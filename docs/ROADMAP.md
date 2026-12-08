@@ -8,15 +8,15 @@ For adding agents and subagents to the harness read stage in progress plus [Cros
 
 ## Status
 
-| Stage | What                               | Status      |
-| ----- | ---------------------------------- | ----------- |
-| 1     | Tokenizer: byte-level BPE          | Done        |
-| 2     | GPT-2 small on CPU                 | Done        |
-| 3     | Llama-style model + int8           | Done        |
-| 4     | Inference harness traits           | Not started |
-| 5     | Metal backend + 4-bit quantization | Not started |
-| 6     | Coding harness                     | Not started |
-| 7     | Stretch: serving or speculative    | Open        |
+| Stage | What                      | Status      |
+| ----- | ------------------------- | ----------- |
+| 1     | Tokenizer: byte-level BPE | Done        |
+| 2     | GPT-2 small on CPU        | Done        |
+| 3     | Llama-style model + int8  | Done        |
+| 4     | Inference harness traits  | Not started |
+| 5     | Coding harness            | Not started |
+| 6     | Stretch: Metal or serving | Undecided   |
+| 7     | Optional: operator fusion | Undecided   |
 
 ## The stack at a glance
 
@@ -453,7 +453,7 @@ Sessions borrow read-only weights, so many can exist at once. Cheap hook for ser
 **Scope**
 
 - **Local model only.** Loop calls stage 4's `Session` and `Sampler` directly over the `Model` trait.
-- **Append-only, prefix-stable context:** keep system instructions and tool definitions fixed at positions `0..P` so multi-turn steps only prefill delta tokens and reuse `Session`'s KV cache. Cap every tool result (bytes/lines, keeping head errors + tail) *before* appending; only run an explicit summarize-and-reset compaction when nearing the context limit instead of deleting middle turns (which shifts RoPE positions and invalidates the cache).
+- **Append-only, prefix-stable context:** keep system instructions and tool definitions fixed at positions `0..P` so multi-turn steps only prefill delta tokens and reuse `Session`'s KV cache. Cap every tool result (bytes/lines, keeping head errors + tail) _before_ appending; only run an explicit summarize-and-reset compaction when nearing the context limit instead of deleting middle turns (which shifts RoPE positions and invalidates the cache).
 - **Chat template and special tokens** for the local model. Format differs per model; templates live in `tokenizer` (HF ships them in `tokenizer_config.json` with the specials). Decide the stage 1 `allowed_special` policy here so file contents containing special-token strings cannot inject control tokens.
 - **Grammar-constrained tool calling:** structured JSON calls enforced at the logit level by stage 4's `LogitProcessor`, rather than relying on prompt formatting instructions.
 - **Tools and edit primitives:** small orthogonal set — read file, edit file (exact search-and-replace or whole-file write rather than brittle line-number patches), grep/glob, run command. Writes and shell commands require permission boundaries; malformed or failed tool calls return actionable error text back to the model instead of crashing the loop.
@@ -522,6 +522,39 @@ Cheaper first variant: prompt lookup decoding. No draft model: match the last fe
 
 ---
 
+## Stage 7: Graph IR and operator fusion (optional)
+
+**What it is.** Today each op = separate `Backend` call that writes its output to memory for next op to read back. Fusion = one kernel doing several ops. This stage describes model as graph, rewrites graph, runs result. Needs stage 6 option A.
+
+```text
+┌────────────┐    ╔══════════╗    ╔═════════════╗    ┌──────────────┐
+│ Model code │ ─▶ ║ Graph IR ║ ─▶ ║ Fusion pass ║ ─▶ │ MetalBackend │
+└────────────┘    ╚══════════╝    ╚═════════════╝    └──────────────┘
+```
+
+**Check before starting.** Profile Metal prefill and decode per op. Build only if non-matmul ops plus dispatch overhead take meaningful share of time. On CPU decode share is small ([Performance ceiling](DEVELOPMENT_NOTES.md#performance-ceiling)).
+
+**Scope**
+
+- Intermediate representation: list of ops, each value defined once (static single assignment), built from Rust model code.
+- One pass first: fuse root mean square normalization, residual add and SwiGLU with their neighbours.
+- Lower fused ops to Metal kernels.
+
+**Done when**
+
+- Fused logits match unfused within tolerance.
+- Report dispatches per token and tok/s, fused vs unfused.
+
+**Left out**
+
+- PyTorch FX or ONNX import: model already lives in Rust.
+- CUDA: no NVIDIA hardware.
+- 8-bit floating-point weights: no hardware support on M3.
+- Dead-code elimination, algebraic simplification: hand-built graph has little to remove. Matter for imported graphs.
+- 4-bit weights: separate quantization work, needs no graph.
+
+---
+
 ## Crate map
 
 Workspace under `crates/`, split by side, not stage. Text side (`tokenizer`) and ids side (`inference`) meet only in crates using both. Model side (`inference`) and hardware side (`backend`, `metal`) meet only at the `Backend` trait. These boundaries sit where data representation changes, so they survive plan changes.
@@ -532,7 +565,7 @@ Workspace under `crates/`, split by side, not stage. Text side (`tokenizer`) and
 
 | Crate                     | Stage               | Holds                                                                                                                                                                                                                                                                                                          | Why a separate crate                                                                                                                                     |
 | ------------------------- | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tokenizer` (exists)      | 1, 3, 6             | Text side: trainer, encoder, decoder, specials, GPT-2 and `tokenizer.json` loaders, Qwen's ChatML prompt, baselines. Later: id-to-bytes table, other chat templates                                                                                                                                             | Foundation. Only `fancy-regex`, plus `serde_json` for `tokenizer.json`                                                                                   |
+| `tokenizer` (exists)      | 1, 3, 6             | Text side: trainer, encoder, decoder, specials, GPT-2 and `tokenizer.json` loaders, Qwen's ChatML prompt, baselines. Later: id-to-bytes table, other chat templates                                                                                                                                            | Foundation. Only `fancy-regex`, plus `serde_json` for `tokenizer.json`                                                                                   |
 | `tokenizer-cli` (exists)  | 1                   | Demo and comparison report                                                                                                                                                                                                                                                                                     | Binary, display only                                                                                                                                     |
 | `inference`               | 2, 3, 4, 7A         | Ids side: safetensors loader, GPT-2 and Llama forward passes, KV cache, int8, `Session`, `Sampler`, `LogitProcessor`, `StopCondition` (byte-matched stop strings), grammar masks, generate loop (ids in, ids out), later the batching scheduler. `Backend` and `CpuBackend` as a module until `backend` splits | No tokenizer dependency. Ids in and out is also what tok/s benchmarks measure                                                                            |
 | `backend`                 | 5                   | `Backend` trait (handle-based), tensor/weight/cache types, `CpuBackend`, split from `inference` when `metal` starts                                                                                                                                                                                            | `inference` and `metal` depend on it, not on each other: model edits do not rebuild `metal`, Metal tests compare against `CpuBackend` without model code |
@@ -567,31 +600,31 @@ Not planned: `engine` crate (shared text layer between `inference` and consumers
 
 Where the crate map rests on a prediction. Raise each when its stage starts, before building on it. Delete a row once it is resolved.
 
-| Stage       | Concern                                                                                                                                                                            | If it goes the other way                                                                                                                                             |
-| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1           | Id-to-bytes table missing (stage 1 open decisions)                                                                                                                                 | Streaming decode, grammar masks, stop strings wait on it                                                                                                             |
-| 4, at start | Does any stage 4 piece need tokenizer code, not just data? Sketch structs and signatures with `todo!()` bodies first; `cargo check` shows a missing dependency before logic exists | The tokenizer-free split breaks; revisit adding a `tokenizer` dependency or an `engine` crate                                                                        |
-| 4           | Sampling stays a separate call after the forward pass, not inside a `Session` step                                                                                                 | Folding it in blocks the stage 5 overlap: [XGrammar](https://arxiv.org/abs/2411.15100) builds the mask on CPU during the GPU forward pass, waiting only at sampling  |
-| 4           | `Session` return types are the commitment. Logits as reusable `&mut [f32]` owned by `Session`; processors edit in place and callers can `.to_vec()`                                | Owned-to-borrowed later breaks every caller; `&[f32]` forces a 608 KiB copy per token before `LogitProcessor` runs                                                   |
-| 4           | `Session` stays `Send`: compile-only `fn assert_send<T: Send>() {}` test                                                                                                           | A private `Rc` or `RefCell` drops `Send` silently; `server` breaks at stage 7A                                                                                       |
-| 4, 7A       | Does `Session`'s API survive continuous batching? Stepping many sessions in one forward pass needs KV internals                                                                    | Scheduler goes in `inference`. If `Session` cannot express batching, rework before stage 6 builds on it                                                              |
-| 4           | Grammar code size                                                                                                                                                                  | Own crate if large                                                                                                                                                   |
-| 4           | `KvCache` rollback and cloning (`truncate(len)`, `Clone`)                                                                                                                          | Append-only cache blocks single-user prefix reuse across stage 6 coding turns, forked worker sessions, and speculative rollback without adding paged blocks          |
-| 4           | `Session` returning logits for all `k` new tokens on demand, not only the last row                                                                                                 | Speculative verification (such as Prompt Lookup Decoding) needs logits at every verified position in one pass                                                        |
-| 4           | Grammar jump-forward hook (optional forced byte run outside `LogitProcessor`)                                                                                                      | Mask-only `LogitProcessor` decodes fixed tool-call syntax one token at a time instead of prefilling forced runs in one shot                                          |
-| 5, at start | `backend` split and handle-based `Backend` redesign (`type Tensor`, `type Weight`, `type Cache`)                                                                                   | Keeping today's `&[f32] -> Vec<f32>` trait forces ~200 Metal command-buffer submissions and host syncs per token, making GPU slower than CPU                         |
-| 6, 7A       | Text wiring repeated in `harness` and `server`                                                                                                                                     | `engine` if past a few calls                                                                                                                                         |
+| Stage       | Concern                                                                                                                                                                            | If it goes the other way                                                                                                                                            |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1           | Id-to-bytes table missing (stage 1 open decisions)                                                                                                                                 | Streaming decode, grammar masks, stop strings wait on it                                                                                                            |
+| 4, at start | Does any stage 4 piece need tokenizer code, not just data? Sketch structs and signatures with `todo!()` bodies first; `cargo check` shows a missing dependency before logic exists | The tokenizer-free split breaks; revisit adding a `tokenizer` dependency or an `engine` crate                                                                       |
+| 4           | Sampling stays a separate call after the forward pass, not inside a `Session` step                                                                                                 | Folding it in blocks the stage 5 overlap: [XGrammar](https://arxiv.org/abs/2411.15100) builds the mask on CPU during the GPU forward pass, waiting only at sampling |
+| 4           | `Session` return types are the commitment. Logits as reusable `&mut [f32]` owned by `Session`; processors edit in place and callers can `.to_vec()`                                | Owned-to-borrowed later breaks every caller; `&[f32]` forces a 608 KiB copy per token before `LogitProcessor` runs                                                  |
+| 4           | `Session` stays `Send`: compile-only `fn assert_send<T: Send>() {}` test                                                                                                           | A private `Rc` or `RefCell` drops `Send` silently; `server` breaks at stage 7A                                                                                      |
+| 4, 7A       | Does `Session`'s API survive continuous batching? Stepping many sessions in one forward pass needs KV internals                                                                    | Scheduler goes in `inference`. If `Session` cannot express batching, rework before stage 6 builds on it                                                             |
+| 4           | Grammar code size                                                                                                                                                                  | Own crate if large                                                                                                                                                  |
+| 4           | `KvCache` rollback and cloning (`truncate(len)`, `Clone`)                                                                                                                          | Append-only cache blocks single-user prefix reuse across stage 6 coding turns, forked worker sessions, and speculative rollback without adding paged blocks         |
+| 4           | `Session` returning logits for all `k` new tokens on demand, not only the last row                                                                                                 | Speculative verification (such as Prompt Lookup Decoding) needs logits at every verified position in one pass                                                       |
+| 4           | Grammar jump-forward hook (optional forced byte run outside `LogitProcessor`)                                                                                                      | Mask-only `LogitProcessor` decodes fixed tool-call syntax one token at a time instead of prefilling forced runs in one shot                                         |
+| 5, at start | `backend` split and handle-based `Backend` redesign (`type Tensor`, `type Weight`, `type Cache`)                                                                                   | Keeping today's `&[f32] -> Vec<f32>` trait forces ~200 Metal command-buffer submissions and host syncs per token, making GPU slower than CPU                        |
+| 6, 7A       | Text wiring repeated in `harness` and `server`                                                                                                                                     | `engine` if past a few calls                                                                                                                                        |
 
 ---
 
 ## Cross-stage constraints
 
-| Constraint                                                                                                                                       | Set in  | Pays off in       | Why                                                                                                 |
-| ------------------------------------------------------------------------------------------------------------------------------------------------ | ------- | ----------------- | --------------------------------------------------------------------------------------------------- |
-| Tensor ops (matmul, RMSNorm, RoPE, softmax, attention) behind `Backend` trait. CPU path stays correctness reference (logits within ~1e-4 of HF). | Stage 2 | Stage 5 (Metal)   | GPU backend must be swappable and checkable against CPU one (trait moves to device handles in 5).   |
-| `Session` supports many concurrent sessions, incremental delta prefill, and `truncate` from start.                                               | Stage 4 | Stages 6, 7       | Prefix reuse across coding turns, forked workers, serving, and speculative rollback without rewrite.|
-| Tokenizer takes vocabulary, merges, pre-tokenizer pattern as data, not constants.                                                                | Stage 1 | Stage 3           | Llama 3 and Qwen ship own.                                                                          |
-| Tokenizer exposes id-to-bytes table, streaming-safe decode, and `allowed_special` policy before untrusted input.                                 | Stage 1 | Stages 4, 6, 7    | Grammar masks, stop strings, SSE streaming, and safe tool-output tokenization.                      |
-| Reference tokenizers and models = test oracles only, never in code path under test.                                                              | All     | All               | Keeps from-scratch rule honest.                                                                     |
-| `inference` never depends on `tokenizer`; takes id-to-bytes table and end-of-sequence id as data.                                                | Stage 2 | Stages 4, 5       | Tokenizer edits never rebuild model or `metal`.                                                     |
-| Sampling is a separate call after the forward pass.                                                                                              | Stage 4 | Stage 5           | CPU builds grammar mask during GPU forward pass.                                                    |
+| Constraint                                                                                                                                       | Set in  | Pays off in     | Why                                                                                                  |
+| ------------------------------------------------------------------------------------------------------------------------------------------------ | ------- | --------------- | ---------------------------------------------------------------------------------------------------- |
+| Tensor ops (matmul, RMSNorm, RoPE, softmax, attention) behind `Backend` trait. CPU path stays correctness reference (logits within ~1e-4 of HF). | Stage 2 | Stage 5 (Metal) | GPU backend must be swappable and checkable against CPU one (trait moves to device handles in 5).    |
+| `Session` supports many concurrent sessions, incremental delta prefill, and `truncate` from start.                                               | Stage 4 | Stages 6, 7     | Prefix reuse across coding turns, forked workers, serving, and speculative rollback without rewrite. |
+| Tokenizer takes vocabulary, merges, pre-tokenizer pattern as data, not constants.                                                                | Stage 1 | Stage 3         | Llama 3 and Qwen ship own.                                                                           |
+| Tokenizer exposes id-to-bytes table, streaming-safe decode, and `allowed_special` policy before untrusted input.                                 | Stage 1 | Stages 4, 6, 7  | Grammar masks, stop strings, SSE streaming, and safe tool-output tokenization.                       |
+| Reference tokenizers and models = test oracles only, never in code path under test.                                                              | All     | All             | Keeps from-scratch rule honest.                                                                      |
+| `inference` never depends on `tokenizer`; takes id-to-bytes table and end-of-sequence id as data.                                                | Stage 2 | Stages 4, 5     | Tokenizer edits never rebuild model or `metal`.                                                      |
+| Sampling is a separate call after the forward pass.                                                                                              | Stage 4 | Stage 5         | CPU builds grammar mask during GPU forward pass.                                                     |

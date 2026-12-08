@@ -18,6 +18,124 @@ pub fn embed(wte: &[f32], wpe: &[f32], ids: &[u32], w: usize) -> Vec<f32> {
     final_vec
 }
 
+pub fn normalize_layer(input: &[f32], weight: &[f32], bias: &[f32], epsilon: f32) -> Vec<f32> {
+    assert!(
+        !weight.is_empty()
+            && weight.len() == bias.len()
+            && input.len().is_multiple_of(weight.len())
+    );
+
+    let mut output: Vec<f32> = Vec::new();
+    let width = weight.len();
+
+    for row in input.chunks_exact(width) {
+        let mut sum = 0.0;
+        for value in row {
+            sum += value;
+        }
+        let mean = sum / width as f32;
+        let mut variance = 0.0;
+        for value in row {
+            variance += (value - mean).powi(2);
+        }
+        variance /= width as f32;
+        let std = (variance + epsilon).sqrt();
+
+        for i in 0..width {
+            let val = ((row[i] - mean) / std) * weight[i] + bias[i];
+            output.push(val);
+        }
+    }
+
+    output
+}
+
+pub fn matmul(
+    x: &[f32],
+    weight: &[f32],
+    bias: &[f32],
+    input_dim: usize,
+    output_dim: usize,
+) -> Vec<f32> {
+    assert!(
+        input_dim > 0
+            && output_dim > 0
+            && x.len().is_multiple_of(input_dim)
+            && weight.len() == input_dim * output_dim
+            && bias.len() == output_dim
+    );
+
+    let mut output = Vec::new();
+    for row in x.chunks_exact(input_dim) {
+        for col in 0..output_dim {
+            let mut acc = bias[col];
+            for k in 0..input_dim {
+                acc += row[k] * weight[k * output_dim + col];
+            }
+            output.push(acc);
+        }
+    }
+    output
+}
+
+pub fn softmax(scores: &[f32]) -> Vec<f32> {
+    assert!(!scores.is_empty());
+
+    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let mut out: Vec<f32> = scores.iter().map(|&s| (s - max).exp()).collect();
+    let sum: f32 = out.iter().sum();
+    for v in &mut out {
+        *v /= sum;
+    }
+    out
+}
+
+pub fn causal_attention(qkv: &[f32], width: usize, n_heads: usize) -> Vec<f32> {
+    assert!(
+        width > 0
+            && n_heads > 0
+            && width.is_multiple_of(n_heads)
+            && qkv.len().is_multiple_of(3 * width)
+    );
+
+    let row_stride = 3 * width;
+    let head_width = width / n_heads;
+    let token_count = qkv.len() / row_stride;
+    let mut output = vec![0.0; token_count * width];
+    let scale = (head_width as f32).sqrt();
+
+    for query_pos in 0..token_count {
+        for head in 0..n_heads {
+            let index = query_pos * row_stride + head * head_width;
+            let query = &qkv[index..index + head_width];
+
+            let mut scores = Vec::new();
+            for key_pos in 0..=query_pos {
+                let key_start = key_pos * row_stride + width + head * head_width;
+                let key = &qkv[key_start..key_start + head_width];
+
+                let mut dot = 0.0;
+                for slot in 0..head_width {
+                    dot += query[slot] * key[slot];
+                }
+                scores.push(dot / scale);
+            }
+            let weights = softmax(&scores);
+
+            let out_start = query_pos * width + head * head_width;
+            for (key_pos, &weight) in weights.iter().enumerate().take(query_pos + 1) {
+                let value_start = key_pos * row_stride + 2 * width + head * head_width;
+                let value = &qkv[value_start..value_start + head_width];
+                for slot in 0..head_width {
+                    output[out_start + slot] += weight * value[slot];
+                }
+            }
+        }
+    }
+
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,6 +184,177 @@ mod tests {
         assert_eq!(got.len(), want.len());
         for (a, b) in got.iter().zip(want) {
             assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn normalize_layer_toy() {
+        let input = [1.0, 7.0, 9.0, 15.0, 15.0, 9.0, 7.0, 1.0];
+        let weight = [0.5, 2.0, 1.0, 0.5];
+        let bias = [0.0, 0.1, -0.2, 0.3];
+        let want = [-0.7, -0.3, 0.0, 1.0, 0.7, 0.5, -0.4, -0.4];
+
+        let got = normalize_layer(&input, &weight, &bias, 1e-5);
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(want) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn normalize_layer_matches_reference() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/data/gpt2/");
+        let model = Path::new(dir).join("model.safetensors");
+        let reference = Path::new(dir).join("reference.safetensors");
+        // both files are gitignored, so a fresh clone has neither
+        if !model.exists() || !reference.exists() {
+            return;
+        }
+        let model = load(&model);
+        let reference = load(&reference);
+
+        let input = &reference["embed"].1;
+        let weight = &model["h.0.ln_1.weight"].1;
+        let bias = &model["h.0.ln_1.bias"].1;
+        let want = &reference["block0.ln_1"].1;
+
+        let got = normalize_layer(input, weight, bias, 1e-5);
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(want) {
+            assert!((a - b).abs() < 1e-5, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn matmul_toy() {
+        // [2, 3] * [3, 4] + [4] -> [2, 4]
+        let x = [
+            1.0, 2.0, 3.0, //
+            4.0, 5.0, 6.0,
+        ];
+        let weight = [
+            1.0, 2.0, 3.0, 4.0, //
+            5.0, 6.0, 7.0, 8.0, //
+            9.0, 10.0, 11.0, 12.0,
+        ];
+        let bias = [0.5, -1.0, 2.0, 0.0];
+        let want = [
+            38.5, 43.0, 52.0, 56.0, //
+            83.5, 97.0, 115.0, 128.0,
+        ];
+
+        assert_eq!(matmul(&x, &weight, &bias, 3, 4), want);
+    }
+
+    #[test]
+    fn matmul_matches_reference() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/data/gpt2/");
+        let model = Path::new(dir).join("model.safetensors");
+        let reference = Path::new(dir).join("reference.safetensors");
+        // both files are gitignored, so a fresh clone has neither
+        if !model.exists() || !reference.exists() {
+            return;
+        }
+        let model = load(&model);
+        let reference = load(&reference);
+
+        let (ln_shape, ln_f) = &reference["ln_f"];
+        let (wte_shape, wte) = &model["wte.weight"];
+        let (logits_shape, logits) = &reference["logits"];
+
+        let t = ln_shape[0];
+        let in_dim = ln_shape[1];
+        let vocab = wte_shape[0];
+        assert_eq!(wte_shape[1], in_dim);
+        assert_eq!(logits_shape, &[t, vocab]);
+
+        // Check a 64-column slice of wte^T so debug `cargo test` stays fast.
+        let out_dim = 64;
+        let mut weight_t = vec![0.0; in_dim * out_dim];
+        for col in 0..out_dim {
+            for k in 0..in_dim {
+                weight_t[k * out_dim + col] = wte[col * in_dim + k];
+            }
+        }
+        let bias = vec![0.0; out_dim];
+
+        let got = matmul(ln_f, &weight_t, &bias, in_dim, out_dim);
+        assert_eq!(got.len(), t * out_dim);
+        for row in 0..t {
+            for col in 0..out_dim {
+                let a = got[row * out_dim + col];
+                let b = logits[row * vocab + col];
+                assert!((a - b).abs() < 1e-4, "row {row} col {col}: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn softmax_toy() {
+        let got = softmax(&[2.0, 1.0, 0.0]);
+        let want = [0.66524096_f32, 0.24472847, 0.09003057];
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(want) {
+            assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        }
+
+        assert_eq!(softmax(&[42.0]), [1.0]);
+    }
+
+    #[test]
+    fn softmax_stability_and_masking() {
+        let base = softmax(&[0.0, -1.0]);
+        assert_eq!(softmax(&[1000.0, 999.0]), base);
+        assert_eq!(softmax(&[-1000.0, -1001.0]), base);
+        assert_eq!(softmax(&[1.0, f32::NEG_INFINITY, 1.0]), [0.5, 0.0, 0.5]);
+    }
+
+    #[test]
+    fn causal_attention_toy() {
+        // 2 tokens, width 4, 2 heads (head_width 2, scale sqrt(2))
+        // each row is [q_h0, q_h1 | k_h0, k_h1 | v_h0, v_h1]
+        let qkv = [
+            1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 2.0, 0.0, 10.0, 20.0, 30.0, 40.0, //
+            2.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 50.0, 60.0, 70.0, 80.0,
+        ];
+        let got = causal_attention(&qkv, 4, 2);
+        let want = [
+            10.0, 20.0, 30.0, 40.0, //
+            42.17719, 52.17719, 37.82281, 47.82281,
+        ];
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(want) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn causal_attention_matches_reference() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/data/gpt2/");
+        let model = Path::new(dir).join("model.safetensors");
+        let reference = Path::new(dir).join("reference.safetensors");
+        // both files are gitignored, so a fresh clone has neither
+        if !model.exists() || !reference.exists() {
+            return;
+        }
+        let model = load(&model);
+        let reference = load(&reference);
+
+        let (ln_shape, ln_1) = &reference["block0.ln_1"];
+        let (_, c_attn_w) = &model["h.0.attn.c_attn.weight"];
+        let (_, c_attn_b) = &model["h.0.attn.c_attn.bias"];
+        let (_, c_proj_w) = &model["h.0.attn.c_proj.weight"];
+        let (_, c_proj_b) = &model["h.0.attn.c_proj.bias"];
+        let want = &reference["block0.attn"].1;
+
+        let width = ln_shape[1];
+        let qkv = matmul(ln_1, c_attn_w, c_attn_b, width, 3 * width);
+        let attn = causal_attention(&qkv, width, 12);
+        let got = matmul(&attn, c_proj_w, c_proj_b, width, width);
+
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(want) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
         }
     }
 }
