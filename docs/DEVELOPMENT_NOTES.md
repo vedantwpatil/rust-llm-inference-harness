@@ -1,5 +1,7 @@
 # Development Notes
 
+AI authored
+
 Why the code is built the way it is: reasoning, cost, measured baselines. Structure and data flow: [ARCHITECTURE.md](ARCHITECTURE.md). Plan and open decisions: [ROADMAP.md](ROADMAP.md). Deep dives: [CHARS_VS_BYTES.md](CHARS_VS_BYTES.md), [I32_VS_U32.md](I32_VS_U32.md). Rust mechanics: [RUST_NOTES.md](RUST_NOTES.md).
 
 ## Stage 1: byte-level BPE
@@ -96,11 +98,11 @@ Decode reads every weight once per token and does about two operations per byte,
 
 **The kernel.** `tile<R, T, U>` multiplies `R` weight rows by `T` activation rows with `U` NEON accumulators per output. A fused multiply-add has a latency of a few cycles but the core starts four per cycle, so one accumulator chain leaves the units idle; `U` independent chains fill them. Register budget: `R * T * U` accumulators out of 32 vector registers. Three shapes are used:
 
-| Shape   | Where                         | Why                                                                                                   |
-| ------- | ----------------------------- | ----------------------------------------------------------------------------------------------------- |
-| `4,4,1` | prefill, 4 tokens at a time   | Each loaded weight is reused across 4 tokens and each activation across 4 rows: compute-bound          |
-| `4,1,4` | decode, leftover tokens       | One token, so there is no reuse to tile for; 4 rows with 4 accumulators keep the loads streaming      |
-| `1,1,4` | `dot`, leftover weight rows   | The plain dot product, also used by attention                                                          |
+| Shape   | Where                       | Why                                                                                              |
+| ------- | --------------------------- | ------------------------------------------------------------------------------------------------ |
+| `4,4,1` | prefill, 4 tokens at a time | Each loaded weight is reused across 4 tokens and each activation across 4 rows: compute-bound    |
+| `4,1,4` | decode, leftover tokens     | One token, so there is no reuse to tile for; 4 rows with 4 accumulators keep the loads streaming |
+| `1,1,4` | `dot`, leftover weight rows | The plain dot product, also used by attention                                                    |
 
 On one core with data in cache `4,4,1` reaches about 113 GFLOP/s (the core's ceiling is roughly 128) and `4,1,4` about 64.
 
@@ -108,12 +110,12 @@ On one core with data in cache `4,4,1` reaches about 113 GFLOP/s (the core's cei
 
 **Results**, 103-token prompt, median run, 8 threads except the last row. Roofline from the bandwidth measured in the same run.
 
-| Version                                          | Prefill (tokens/s) | Decode (tokens/s) | Decode share of roofline |
-| ------------------------------------------------ | ------------------ | ----------------- | ------------------------ |
-| rayon, 8-accumulator `dot`                       | 705                | 121               | about 50%                |
-| spinning pool, tiled NEON kernels                | about 1200         | about 177         | 75%                      |
-| plus parallel `gelu` and transpose               | about 2600         | about 185 to 193  | about 75%                |
-| plus the [performance-ceiling work](#performance-ceiling), prefill on 10 threads | about 3800 | about 215 | about 85% |
+| Version                                                                          | Prefill (tokens/s) | Decode (tokens/s) | Decode share of roofline |
+| -------------------------------------------------------------------------------- | ------------------ | ----------------- | ------------------------ |
+| rayon, 8-accumulator `dot`                                                       | 705                | 121               | about 50%                |
+| spinning pool, tiled NEON kernels                                                | about 1200         | about 177         | 75%                      |
+| plus parallel `gelu` and transpose                                               | about 2600         | about 185 to 193  | about 75%                |
+| plus the [performance-ceiling work](#performance-ceiling), prefill on 10 threads | about 3800         | about 215         | about 85%                |
 
 Prefill is about 440 GFLOP/s (17.5 GFLOP for the prompt in about 40 ms). Decode matmul runs at about 107 GB/s of the roughly 120 GB/s probe, so what is left of the gap to the roofline is spread thin: `gelu` and attention take about 0.3 ms each of 5.3 ms, and each parallel region still pays a small wake-up and join cost.
 
@@ -158,11 +160,11 @@ Weights are symmetric int8 with one scale per output row (`scale = max|row| / 12
 
 Same roofline as stage 2: `bandwidth / (weight bytes + KV bytes)`. Prefill pushes 101 tokens through 358M matrix-multiplied parameters (the embedding table is only read for the last row): 72 Gop for the layers. Prefill tokens/s is lower than GPT-2's because each token costs 4 times the arithmetic.
 
-| 10 performance cores, decode on 8        | Prefill (tokens/s) | Decode (tokens/s) | Decode share of its roofline |
-| ---------------------------------------- | ------------------ | ----------------- | ---------------------------- |
-| GPT-2, float32, 103 tokens               | about 3800         | about 215         | about 85%                    |
-| Qwen2.5-Coder-0.5B, float32, 101 tokens  | about 1000         | about 56          | about 86%                    |
-| Qwen2.5-Coder-0.5B, int8, 101 tokens     | about 2500         | about 205         | about 80%                    |
+| 10 performance cores, decode on 8       | Prefill (tokens/s) | Decode (tokens/s) | Decode share of its roofline |
+| --------------------------------------- | ------------------ | ----------------- | ---------------------------- |
+| GPT-2, float32, 103 tokens              | about 3800         | about 215         | about 85%                    |
+| Qwen2.5-Coder-0.5B, float32, 101 tokens | about 1000         | about 56          | about 86%                    |
+| Qwen2.5-Coder-0.5B, int8, 101 tokens    | about 2500         | about 205         | about 80%                    |
 
 `crates/inference/scripts/compare.py` runs the same Qwen weights and prompt through this engine, llama.cpp and candle on the CPU cores, and checks that float32 greedy tokens match. Its int8 row is not like for like: llama.cpp and candle use the `Q8_0` format, which sets scales per 32 weights, where this engine sets one weight scale per row and one activation scale per 128 values, and accuracy is not compared across them. mlx-lm is not part of it: it runs on the GPU.
 
@@ -170,13 +172,13 @@ Same roofline as stage 2: `bandwidth / (weight bytes + KV bytes)`. Prefill pushe
 
 Each number below is measured, not estimated: `ceilings` times register-only loops and memory streaming on this chip, `bench` times the model, and the gap between them is accounted for. The `bench` breakdown prints milliseconds per op and, for decode, GB/s per matmul shape.
 
-| Limit (M3 Max)                       | Measured                                                                                           |
-| ------------------------------------ | -------------------------------------------------------------------------------------------------- |
-| Memory read, 2 or more threads       | 125 to 128 GB/s (one thread: 83)                                                                   |
-| float32 fused multiply-add           | 120 Gop/s per thread, 1140 on 10                                                                   |
-| int8 `sdot`                          | 481 Gop/s per thread, 4570 on 10 (95% scaling). `smmla` measures the same, so it buys nothing      |
-| One cold slice streamed per region   | 0.8 MB: 59 to 78 GB/s, 1 MB: 66 to 100, 4.4 MB: 103 to 117, 8.8 MB: 110 to 123 (4 to 10 threads) |
-| Empty parallel region                | 0.3 µs on 4 threads, 2.8 on 8, 3.3 on 10                                                           |
+| Limit (M3 Max)                     | Measured                                                                                         |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------ |
+| Memory read, 2 or more threads     | 125 to 128 GB/s (one thread: 83)                                                                 |
+| float32 fused multiply-add         | 120 Gop/s per thread, 1140 on 10                                                                 |
+| int8 `sdot`                        | 481 Gop/s per thread, 4570 on 10 (95% scaling). `smmla` measures the same, so it buys nothing    |
+| One cold slice streamed per region | 0.8 MB: 59 to 78 GB/s, 1 MB: 66 to 100, 4.4 MB: 103 to 117, 8.8 MB: 110 to 123 (4 to 10 threads) |
+| Empty parallel region              | 0.3 µs on 4 threads, 2.8 on 8, 3.3 on 10                                                         |
 
 **Decode, Qwen int8: 5.0 ms per token against 3.9 ms at the roofline.** The 1.1 ms gap is three parts.
 
@@ -188,11 +190,11 @@ Float32 Qwen and GPT-2 decode are the same story at 86% and 85% of their rooflin
 
 **Prefill, Qwen int8: 40 ms for 101 tokens.**
 
-| Step                                                   | Time for the 72 Gop of layer matmuls |
-| ------------------------------------------------------ | ------------------------------------ |
-| `sdot` peak on 10 threads                              | 15.8 ms                              |
-| the 4 by 4 tile on 10 threads, operands in L1          | 25.9 ms (280 Gop/s per thread)       |
-| measured, `CpuBackend::matmul`                         | 32.6 ms (2220 Gop/s)                 |
+| Step                                          | Time for the 72 Gop of layer matmuls |
+| --------------------------------------------- | ------------------------------------ |
+| `sdot` peak on 10 threads                     | 15.8 ms                              |
+| the 4 by 4 tile on 10 threads, operands in L1 | 25.9 ms (280 Gop/s per thread)       |
+| measured, `CpuBackend::matmul`                | 32.6 ms (2220 Gop/s)                 |
 
 - Peak to tile: a 4 by 4 tile does 128 `sdot` per block of 128 values, and with them 64 loads and about 36 other vector instructions: zeroing the 16 int32 sums, 12 pairwise adds that collapse each token's four row sums into one vector, 4 conversions and 4 multiply-adds that apply the block's scale. A loads-and-`sdot`-only tile reaches 386 Gop/s per thread, so the per-block scale (which is what the accuracy needs) costs a fifth to a quarter.
 - Tile to measured: 87 to 89% on the large matrices (2430 to 2480 Gop/s) and 56 to 61% on the two small ones (1560 and 1720). A matmul is three regions (quantize the scales, quantize the values, multiply), 56 to 72 tasks of 16 rows on 10 threads leave a tail, and a 100 µs call has little room for either.

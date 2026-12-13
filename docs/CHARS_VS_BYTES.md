@@ -1,5 +1,7 @@
 # Chars vs bytes as BPE base symbols
 
+Human Authored, AI cleanup/Co-author
+
 Table facts (which bytes map where): [DEVELOPMENT_NOTES.md](DEVELOPMENT_NOTES.md#bytes-to-unicode).
 
 The Hugging Face course starts BPE from the characters in the corpus. This project starts from the 256 byte values: `tokenize_bpe` splits each chunk with `.bytes()`, not `.chars()`, and maps each byte to a symbol through the fixed `bytes_to_unicode` table. All 256 symbols are always in the base vocabulary.

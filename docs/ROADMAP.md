@@ -1,5 +1,7 @@
 # Roadmap
 
+AI Authored
+
 Project build LLM stack from scratch in Rust, bottom-up: tokenizer, then inference pipeline, then coding harness on top. Each stage = layer next one stands on. This doc = plan: what each stage is, what it adds to pipeline, how verified, what still undecided.
 
 Related: [ARCHITECTURE.md](ARCHITECTURE.md) (how code is laid out today), [DEVELOPMENT_NOTES.md](DEVELOPMENT_NOTES.md) (why), [RESEARCH.md](RESEARCH.md) (tokenizer notes).

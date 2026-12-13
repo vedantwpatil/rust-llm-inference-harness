@@ -1,5 +1,7 @@
 # Architecture
 
+AI Authored
+
 How the code is structured today. Why it is built this way: [DEVELOPMENT_NOTES.md](DEVELOPMENT_NOTES.md). Planned crates and stages: [ROADMAP.md](ROADMAP.md#crate-map).
 
 Cargo workspace, one crate per layer:
@@ -12,15 +14,15 @@ Cargo workspace, one crate per layer:
 
 A tokenizer is normalizer, then pre-tokenizer, then model. This one has no normalizer: on a fixed corpus the text can be fixed up front, though a general dataset would want one.
 
-| Module        | Holds                                                                                                                                                   |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `baseline`    | `tokenize_by_char`, `tokenize_by_word`, `tokenize_by_byte`: naive tokenizers the BPE one is compared against                                            |
-| `pretokenize` | `pre_tokenize` and `GPT2_PATTERN`: GPT-2's regex split via `fancy-regex`. Merges never cross a chunk                                                     |
-| `byte_level`  | `bytes_to_unicode`: GPT-2's byte to printable-char table, `[char; 256]` indexed by byte                                                                  |
-| `train`       | `tokenize_bpe` (the trainer), `compute_pair_freqs`, `merge_pairs`                                                                                       |
-| `encode`      | `encode_chunk`: replays merges on one chunk, lowest rank first. `build_ranks`, `build_vocab_ids`                                                         |
+| Module        | Holds                                                                                                                                                                     |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `baseline`    | `tokenize_by_char`, `tokenize_by_word`, `tokenize_by_byte`: naive tokenizers the BPE one is compared against                                                              |
+| `pretokenize` | `pre_tokenize` and `GPT2_PATTERN`: GPT-2's regex split via `fancy-regex`. Merges never cross a chunk                                                                      |
+| `byte_level`  | `bytes_to_unicode`: GPT-2's byte to printable-char table, `[char; 256]` indexed by byte                                                                                   |
+| `train`       | `tokenize_bpe` (the trainer), `compute_pair_freqs`, `merge_pairs`                                                                                                         |
+| `encode`      | `encode_chunk`: replays merges on one chunk, lowest rank first. `build_ranks`, `build_vocab_ids`                                                                          |
 | `tokenizer`   | `Tokenizer { vocab, merges, ranks, vocab_ids, pattern, specials, .. }`: `train`, `from_gpt2_merges`, `from_tokenizer_json`, `encode`, `decode`, `decode_stream`. `chatml` |
-| `metrics`     | `bytes_per_token`                                                                                                                                       |
+| `metrics`     | `bytes_per_token`                                                                                                                                                         |
 
 `encode` cuts special tokens out first, then pre-tokenizes and replays merges. `decode` joins bytes across tokens and builds the `String` once at the end. `decode_stream(id, &mut pending)` is the one-id-at-a-time version: the caller owns `pending`, an incomplete UTF-8 tail stays in it. Both share `token_bytes`.
 
@@ -69,19 +71,19 @@ Encode and decode: pre-split, bytes to unicode, merge by rank; and back through 
 
 `inference` has no tokenizer dependency: it takes ids and returns logits. Demos and benchmarks live in `crates/inference/examples/` and use `tokenizer` as a dev-dependency.
 
-| Module        | Holds                                                                                                                                                         |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `safetensors` | `load`: 8-byte header length, JSON header, raw bytes (F32 or BF16, widened to f32) into `Tensors`, a `HashMap` from tensor name to shape and flat row-major values. `take` removes one by name |
-| `backend`     | `Matrix { rows, cols, weights }` with `Weights::{F32, Q8}`, `AttnShape`, the `Backend` trait: `matmul`, `layernorm`, `rmsnorm`, `gelu`, `swiglu`, `rope`, `softmax`, `attention` |
-| `cpu`         | `CpuBackend { pool }`: the reference `Backend`. Parallel across a `Pool`, matmul through `kernel`; prefill uses every performance core and decode 8              |
+| Module        | Holds                                                                                                                                                                                             |
+| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `safetensors` | `load`: 8-byte header length, JSON header, raw bytes (F32 or BF16, widened to f32) into `Tensors`, a `HashMap` from tensor name to shape and flat row-major values. `take` removes one by name    |
+| `backend`     | `Matrix { rows, cols, weights }` with `Weights::{F32, Q8}`, `AttnShape`, the `Backend` trait: `matmul`, `layernorm`, `rmsnorm`, `gelu`, `swiglu`, `rope`, `softmax`, `attention`                  |
+| `cpu`         | `CpuBackend { pool }`: the reference `Backend`. Parallel across a `Pool`, matmul through `kernel`; prefill uses every performance core and decode 8                                               |
 | `kernel`      | `tile<R, T, U>`: `R` weight rows against `T` activation rows, NEON on aarch64, scalar elsewhere. `dot` is the 1 by 1 case. `tile_q8<R, T>`: the int8 version, with `q8_scale` and `quantize_into` |
-| `pool`        | `Pool`: persistent fork-join thread pool. `run(n_tasks, f)`, `for_each_chunk_mut(slice, chunk, f)`, and their `_width` forms that limit a region to its first threads |
-| `kv_cache`    | `KvCache`: per layer, keys and values as flat `[position][kv_dim]` vectors, plus the number of positions held                                                 |
-| `ops`         | `embed`, `add_in_place`, `argmax`, `split_columns`                                                                                                            |
-| `model`       | `Model` trait: `new_cache`, `forward`, `forward_trace`, `weight_bytes`, and the provided greedy loop `generate_each` / `generate_greedy`. `Trace`              |
-| `gpt2`        | `Gpt2<B: Backend>`: `from_tensors`, implements `Model`                                                                                                        |
-| `config`      | `LlamaConfig::from_json`: sizes, norm epsilon, rope base, tied embeddings, end-of-sequence ids, optional Llama 3 `RopeScaling`. `inv_freq`                    |
-| `llama`       | `Llama<B: Backend>`: `from_dir`, `from_tensors`, `quantize`, implements `Model`                                                                               |
+| `pool`        | `Pool`: persistent fork-join thread pool. `run(n_tasks, f)`, `for_each_chunk_mut(slice, chunk, f)`, and their `_width` forms that limit a region to its first threads                             |
+| `kv_cache`    | `KvCache`: per layer, keys and values as flat `[position][kv_dim]` vectors, plus the number of positions held                                                                                     |
+| `ops`         | `embed`, `add_in_place`, `argmax`, `split_columns`                                                                                                                                                |
+| `model`       | `Model` trait: `new_cache`, `forward`, `forward_trace`, `weight_bytes`, and the provided greedy loop `generate_each` / `generate_greedy`. `Trace`                                                 |
+| `gpt2`        | `Gpt2<B: Backend>`: `from_tensors`, implements `Model`                                                                                                                                            |
+| `config`      | `LlamaConfig::from_json`: sizes, norm epsilon, rope base, tied embeddings, end-of-sequence ids, optional Llama 3 `RopeScaling`. `inv_freq`                                                        |
+| `llama`       | `Llama<B: Backend>`: `from_dir`, `from_tensors`, `quantize`, implements `Model`                                                                                                                   |
 
 ### Contracts
 
