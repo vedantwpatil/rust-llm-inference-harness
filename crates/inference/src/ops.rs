@@ -136,11 +136,43 @@ pub fn causal_attention(qkv: &[f32], width: usize, n_heads: usize) -> Vec<f32> {
     output
 }
 
+pub fn gelu(input: &[f32]) -> Vec<f32> {
+    let constant = (2.0_f32 / std::f32::consts::PI).sqrt();
+
+    input
+        .iter()
+        .map(|&value| {
+            let inner = constant * (value + 0.044715 * value.powi(3));
+            0.5 * value * (1.0 + inner.tanh())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::safetensors::load;
+    use std::collections::HashMap;
     use std::path::Path;
+    use std::sync::OnceLock;
+
+    type Tensors = HashMap<String, (Vec<usize>, Vec<f32>)>;
+
+    fn gpt2_fixtures() -> Option<&'static (Tensors, Tensors)> {
+        static FIXTURES: OnceLock<Option<(Tensors, Tensors)>> = OnceLock::new();
+        FIXTURES
+            .get_or_init(|| {
+                let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/data/gpt2/");
+                let model = Path::new(dir).join("model.safetensors");
+                let reference = Path::new(dir).join("reference.safetensors");
+                // both files are gitignored, so a fresh clone has neither
+                if !model.exists() || !reference.exists() {
+                    return None;
+                }
+                Some((load(&model), load(&reference)))
+            })
+            .as_ref()
+    }
 
     #[test]
     fn embed_toy() {
@@ -163,15 +195,9 @@ mod tests {
 
     #[test]
     fn embed_matches_reference() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/data/gpt2/");
-        let model = Path::new(dir).join("model.safetensors");
-        let reference = Path::new(dir).join("reference.safetensors");
-        // both files are gitignored, so a fresh clone has neither
-        if !model.exists() || !reference.exists() {
+        let Some((model, reference)) = gpt2_fixtures() else {
             return;
-        }
-        let model = load(&model);
-        let reference = load(&reference);
+        };
 
         let (shape, wte) = &model["wte.weight"];
         let (_, wpe) = &model["wpe.weight"];
@@ -203,15 +229,9 @@ mod tests {
 
     #[test]
     fn normalize_layer_matches_reference() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/data/gpt2/");
-        let model = Path::new(dir).join("model.safetensors");
-        let reference = Path::new(dir).join("reference.safetensors");
-        // both files are gitignored, so a fresh clone has neither
-        if !model.exists() || !reference.exists() {
+        let Some((model, reference)) = gpt2_fixtures() else {
             return;
-        }
-        let model = load(&model);
-        let reference = load(&reference);
+        };
 
         let input = &reference["embed"].1;
         let weight = &model["h.0.ln_1.weight"].1;
@@ -248,15 +268,9 @@ mod tests {
 
     #[test]
     fn matmul_matches_reference() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/data/gpt2/");
-        let model = Path::new(dir).join("model.safetensors");
-        let reference = Path::new(dir).join("reference.safetensors");
-        // both files are gitignored, so a fresh clone has neither
-        if !model.exists() || !reference.exists() {
+        let Some((model, reference)) = gpt2_fixtures() else {
             return;
-        }
-        let model = load(&model);
-        let reference = load(&reference);
+        };
 
         let (ln_shape, ln_f) = &reference["ln_f"];
         let (wte_shape, wte) = &model["wte.weight"];
@@ -330,15 +344,9 @@ mod tests {
 
     #[test]
     fn causal_attention_matches_reference() {
-        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/data/gpt2/");
-        let model = Path::new(dir).join("model.safetensors");
-        let reference = Path::new(dir).join("reference.safetensors");
-        // both files are gitignored, so a fresh clone has neither
-        if !model.exists() || !reference.exists() {
+        let Some((model, reference)) = gpt2_fixtures() else {
             return;
-        }
-        let model = load(&model);
-        let reference = load(&reference);
+        };
 
         let (ln_shape, ln_1) = &reference["block0.ln_1"];
         let (_, c_attn_w) = &model["h.0.attn.c_attn.weight"];
@@ -351,6 +359,42 @@ mod tests {
         let qkv = matmul(ln_1, c_attn_w, c_attn_b, width, 3 * width);
         let attn = causal_attention(&qkv, width, 12);
         let got = matmul(&attn, c_proj_w, c_proj_b, width, width);
+
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(want) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn gelu_toy() {
+        let got = gelu(&[-3.0, -1.0, 0.0, 1.0, 3.0]);
+        let want = [-0.003637, -0.158808, 0.0, 0.841192, 2.99636];
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(want) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+        assert!(gelu(&[]).is_empty());
+    }
+
+    #[test]
+    fn gelu_matches_reference() {
+        let Some((model, reference)) = gpt2_fixtures() else {
+            return;
+        };
+
+        let (ln_shape, ln_2) = &reference["block0.ln_2"];
+        let (fc_shape, c_fc_w) = &model["h.0.mlp.c_fc.weight"];
+        let (_, c_fc_b) = &model["h.0.mlp.c_fc.bias"];
+        let (_, c_proj_w) = &model["h.0.mlp.c_proj.weight"];
+        let (_, c_proj_b) = &model["h.0.mlp.c_proj.bias"];
+        let want = &reference["block0.mlp"].1;
+
+        let width = ln_shape[1];
+        let hidden = fc_shape[1];
+        let up = matmul(ln_2, c_fc_w, c_fc_b, width, hidden);
+        let act = gelu(&up);
+        let got = matmul(&act, c_proj_w, c_proj_b, hidden, width);
 
         assert_eq!(got.len(), want.len());
         for (a, b) in got.iter().zip(want) {
