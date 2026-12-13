@@ -1,6 +1,8 @@
 use std::{collections::HashMap, path::Path};
 
-pub fn load(path: &Path) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
+pub type Tensors = HashMap<String, (Vec<usize>, Vec<f32>)>;
+
+pub fn load(path: &Path) -> Tensors {
     let bytes = std::fs::read(path).unwrap();
     let n = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
     let header_end = 8 + n as usize;
@@ -35,6 +37,24 @@ pub fn load(path: &Path) -> HashMap<String, (Vec<usize>, Vec<f32>)> {
         tensors.insert(name.clone(), (shape, values));
     }
     tensors
+}
+
+#[cfg(test)]
+pub(crate) fn gpt2_fixtures() -> Option<&'static (Tensors, Tensors)> {
+    static FIXTURES: std::sync::OnceLock<Option<(Tensors, Tensors)>> =
+        std::sync::OnceLock::new();
+    FIXTURES
+        .get_or_init(|| {
+            let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/data/gpt2/");
+            let model = Path::new(dir).join("model.safetensors");
+            let reference = Path::new(dir).join("reference.safetensors");
+            // both files are gitignored, so a fresh clone has neither
+            if !model.exists() || !reference.exists() {
+                return None;
+            }
+            Some((load(&model), load(&reference)))
+        })
+        .as_ref()
 }
 
 #[cfg(test)]

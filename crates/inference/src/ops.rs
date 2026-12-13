@@ -148,31 +148,39 @@ pub fn gelu(input: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+pub fn add(a: &[f32], b: &[f32]) -> Vec<f32> {
+    assert_eq!(a.len(), b.len());
+
+    a.iter().zip(b).map(|(a, b)| a + b).collect()
+}
+
+pub fn matmul_transposed(
+    x: &[f32],
+    weight: &[f32],
+    input_dim: usize,
+    output_dim: usize,
+) -> Vec<f32> {
+    assert!(
+        input_dim > 0
+            && output_dim > 0
+            && x.len().is_multiple_of(input_dim)
+            && weight.len() == output_dim * input_dim
+    );
+
+    let mut output = Vec::new();
+    for row in x.chunks_exact(input_dim) {
+        for weight_row in weight.chunks_exact(input_dim) {
+            let acc: f32 = row.iter().zip(weight_row).map(|(a, b)| a * b).sum();
+            output.push(acc);
+        }
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::safetensors::load;
-    use std::collections::HashMap;
-    use std::path::Path;
-    use std::sync::OnceLock;
-
-    type Tensors = HashMap<String, (Vec<usize>, Vec<f32>)>;
-
-    fn gpt2_fixtures() -> Option<&'static (Tensors, Tensors)> {
-        static FIXTURES: OnceLock<Option<(Tensors, Tensors)>> = OnceLock::new();
-        FIXTURES
-            .get_or_init(|| {
-                let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/data/gpt2/");
-                let model = Path::new(dir).join("model.safetensors");
-                let reference = Path::new(dir).join("reference.safetensors");
-                // both files are gitignored, so a fresh clone has neither
-                if !model.exists() || !reference.exists() {
-                    return None;
-                }
-                Some((load(&model), load(&reference)))
-            })
-            .as_ref()
-    }
+    use crate::safetensors::gpt2_fixtures;
 
     #[test]
     fn embed_toy() {
@@ -399,6 +407,65 @@ mod tests {
         assert_eq!(got.len(), want.len());
         for (a, b) in got.iter().zip(want) {
             assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn add_toy() {
+        assert_eq!(
+            add(&[1.0, -2.5, 3.0, 0.0], &[0.5, 2.5, -1.0, 4.0]),
+            [1.5, 0.0, 2.0, 4.0]
+        );
+        assert!(add(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn matmul_transposed_toy() {
+        // [2, 3] @ [4, 3]^T -> [2, 4]
+        let x = [
+            1.0, 2.0, 3.0, //
+            4.0, 5.0, 6.0,
+        ];
+        let weight = [
+            1.0, 0.0, 0.0, //
+            0.0, 1.0, 0.0, //
+            1.0, 1.0, 1.0, //
+            2.0, -1.0, 0.5,
+        ];
+        let want = [
+            1.0, 2.0, 6.0, 1.5, //
+            4.0, 5.0, 15.0, 6.0,
+        ];
+
+        assert_eq!(matmul_transposed(&x, &weight, 3, 4), want);
+    }
+
+    #[test]
+    fn matmul_transposed_matches_reference() {
+        let Some((model, reference)) = gpt2_fixtures() else {
+            return;
+        };
+
+        let (ln_shape, ln_f) = &reference["ln_f"];
+        let (wte_shape, wte) = &model["wte.weight"];
+        let (logits_shape, logits) = &reference["logits"];
+
+        let t = ln_shape[0];
+        let in_dim = ln_shape[1];
+        let vocab = wte_shape[0];
+        assert_eq!(wte_shape[1], in_dim);
+        assert_eq!(logits_shape, &[t, vocab]);
+
+        // Check a 64-row slice of wte directly without transposing.
+        let out_dim = 64;
+        let got = matmul_transposed(ln_f, &wte[..out_dim * in_dim], in_dim, out_dim);
+        assert_eq!(got.len(), t * out_dim);
+        for row in 0..t {
+            for col in 0..out_dim {
+                let a = got[row * out_dim + col];
+                let b = logits[row * vocab + col];
+                assert!((a - b).abs() < 1e-4, "row {row} col {col}: {a} vs {b}");
+            }
         }
     }
 }
