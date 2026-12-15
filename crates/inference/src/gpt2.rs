@@ -55,3 +55,101 @@ pub fn forward_hidden(weights: &Tensors, ids: &[u32]) -> Vec<f32> {
 
     ops::normalize_layer(&hidden, final_layer_norm, final_layer_bias, 1e-5)
 }
+
+pub fn forward(weights: &Tensors, ids: &[u32]) -> Vec<f32> {
+    let hidden = forward_hidden(weights, ids);
+    let (wte_shape, wte) = &weights["wte.weight"];
+
+    let vocab = wte_shape[0];
+    let width = wte_shape[1];
+
+    ops::matmul_transposed(&hidden, wte, width, vocab)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::safetensors::gpt2_fixtures;
+
+    fn assert_close(got: &[f32], want: &[f32], atol: f32, rtol: f32) {
+        assert_eq!(got.len(), want.len());
+        for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+            let diff = (a - b).abs();
+            let tol = atol + rtol * b.abs();
+            assert!(
+                diff <= tol,
+                "index {i}: {a} vs {b} (diff {diff} > tol {tol})"
+            );
+        }
+    }
+
+    fn ids_from(reference: &Tensors, key: &str) -> Vec<u32> {
+        reference[key].1.iter().map(|&x| x as u32).collect()
+    }
+
+    #[test]
+    fn block0_matches_reference() {
+        let Some((model, reference)) = gpt2_fixtures() else {
+            return;
+        };
+
+        let got = transformer_block(&reference["embed"].1, model, 0);
+        assert_close(&got, &reference["block.0"].1, 1e-4, 1e-5);
+    }
+
+    #[test]
+    fn all_blocks_match_reference() {
+        let Some((model, reference)) = gpt2_fixtures() else {
+            return;
+        };
+
+        let mut hidden = reference["embed"].1.clone();
+        for layer in 0..12 {
+            hidden = transformer_block(&hidden, model, layer);
+            let want = &reference[&format!("block.{layer}")].1;
+            assert_close(&hidden, want, 1e-3, 1e-4);
+        }
+    }
+
+    #[test]
+    fn forward_hidden_matches_reference() {
+        let Some((model, reference)) = gpt2_fixtures() else {
+            return;
+        };
+
+        let ids = ids_from(reference, "ids");
+        let got = forward_hidden(model, &ids);
+        assert_close(&got, &reference["ln_f"].1, 1e-3, 1e-4);
+    }
+
+    #[test]
+    fn forward_matches_reference() {
+        let Some((model, reference)) = gpt2_fixtures() else {
+            return;
+        };
+
+        let ids = ids_from(reference, "ids");
+        let (logits_shape, want) = &reference["logits"];
+        let vocab = logits_shape[1];
+
+        let got = forward(model, &ids);
+        assert_close(&got, want, 1e-2, 1e-4);
+
+        let top = |row: &[f32]| {
+            row.iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0
+        };
+        for pos in 0..ids.len() {
+            let got_row = &got[pos * vocab..(pos + 1) * vocab];
+            let want_row = &want[pos * vocab..(pos + 1) * vocab];
+            assert_eq!(
+                top(got_row),
+                top(want_row),
+                "top token mismatch at pos {pos}"
+            );
+        }
+    }
+}
