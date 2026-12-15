@@ -37,5 +37,21 @@ pub fn transformer_block(input: &[f32], weights: &Tensors, layer: usize) -> Vec<
     let mlp_proj_bias = layer_values(weights, layer, "mlp.c_proj.bias");
     let mlp_out = ops::matmul(&act, mlp_proj_weight, mlp_proj_bias, hidden, width);
 
-    ops::add(&attn_out, &mlp_out)
+    ops::add(&after_attn, &mlp_out)
+}
+
+pub fn forward_hidden(weights: &Tensors, ids: &[u32]) -> Vec<f32> {
+    let (wte_shape, wte) = &weights["wte.weight"];
+    let (_, wpe) = &weights["wpe.weight"];
+    let width = wte_shape[1];
+    let mut hidden = ops::embed(wte, wpe, ids, width);
+
+    for layer in 0..12 {
+        hidden = transformer_block(&hidden, weights, layer);
+    }
+
+    let final_layer_norm = &weights["ln_f.weight"].1;
+    let final_layer_bias = &weights["ln_f.bias"].1;
+
+    ops::normalize_layer(&hidden, final_layer_norm, final_layer_bias, 1e-5)
 }
