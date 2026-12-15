@@ -66,6 +66,30 @@ pub fn forward(weights: &Tensors, ids: &[u32]) -> Vec<f32> {
     ops::matmul_transposed(&hidden, wte, width, vocab)
 }
 
+pub fn generate_greedy(weights: &Tensors, prompt: &[u32], max_new_tokens: usize) -> Vec<u32> {
+    assert!(!prompt.is_empty());
+    let mut tokens = prompt.to_vec();
+    let (wte_shape, wte) = &weights["wte.weight"];
+
+    let vocab = wte_shape[0];
+    let width = wte_shape[1];
+
+    for _ in 0..max_new_tokens {
+        let hidden = forward_hidden(weights, &tokens);
+        let last = &hidden[hidden.len() - width..];
+        let score = ops::matmul_transposed(last, wte, width, vocab);
+        let mut best_idx = 0;
+        for (i, &val) in score.iter().enumerate() {
+            if val > score[best_idx] {
+                best_idx = i;
+            }
+        }
+        tokens.push(best_idx as u32);
+    }
+
+    tokens
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +175,35 @@ mod tests {
                 "top token mismatch at pos {pos}"
             );
         }
+    }
+
+    #[test]
+    fn generate_greedy_two_tokens_matches_reference() {
+        let Some((model, reference)) = gpt2_fixtures() else {
+            return;
+        };
+
+        let prompt = ids_from(reference, "ids");
+        let want = ids_from(reference, "greedy_ids");
+
+        assert_eq!(generate_greedy(model, &prompt, 0), prompt);
+        assert_eq!(
+            generate_greedy(model, &prompt, 2),
+            want[..prompt.len() + 2]
+        );
+    }
+
+    #[test]
+    #[ignore = "slow in debug mode; run with: cargo test --release -p inference -- --ignored"]
+    fn generate_greedy_full_matches_reference() {
+        let Some((model, reference)) = gpt2_fixtures() else {
+            return;
+        };
+
+        let prompt = ids_from(reference, "ids");
+        let want = ids_from(reference, "greedy_ids");
+        let new_tokens = want.len() - prompt.len();
+
+        assert_eq!(generate_greedy(model, &prompt, new_tokens), want);
     }
 }
