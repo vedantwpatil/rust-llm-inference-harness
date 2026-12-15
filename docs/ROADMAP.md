@@ -16,9 +16,9 @@ For adding agents and subagents to the harness read stage in progress plus [Cros
 | 2     | GPT-2 small on CPU        | Done        |
 | 3     | Llama-style model + int8  | Done        |
 | 4     | Inference harness traits  | Not started |
-| 5     | Coding harness            | Not started |
-| 6     | Stretch: Metal or serving | Undecided   |
-| 7     | Optional: operator fusion | Undecided   |
+| 5     | GPU backends (CUDA FFI -> Metal) + 4-bit | Not started |
+| 6     | Coding harness                           | Not started |
+| 7     | Stretch: serving, speculative, fusion    | Undecided   |
 
 ## The stack at a glance
 
@@ -26,7 +26,7 @@ For adding agents and subagents to the harness read stage in progress plus [Cros
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │ 6  Coding harness     agent loop · tools · append-only context · evals      │
 ├─────────────────────────────────────────────────────────────────────────────┤
-│ 5  Metal + 4-bit      GPU kernels · backend-owned buffers · Q4 · f16 cache  │
+│ 5  GPU + 4-bit        CUDA (C++ FFI) -> Metal port · handles · Q4 · f16 KV  │
 ├─────────────────────────────────────────────────────────────────────────────┤
 │ 4  Inference harness  Session · LogitProcessor · Sampler · StopCondition    │
 ├─────────────────────────────────────────────────────────────────────────────┤
@@ -227,7 +227,7 @@ Inside forward pass, each of 12 blocks = two residual steps. `(+)` adds block's 
 
 ## Stage 3: Llama-style model and int8
 
-**What it is.** Modern architecture: Llama 3.2 1B or small Qwen coder model. Skeleton stays (embed, N blocks, final norm, logits) but four parts swapped, weights get quantized. Coder-capable architecture also what stage 6 needs (scaled up to `Qwen2.5-Coder-7B-Instruct` once stage 5 adds Metal and 4-bit weights).
+**What it is.** Modern architecture: Llama 3.2 1B or small Qwen coder model. Skeleton stays (embed, N blocks, final norm, logits) but four parts swapped, weights get quantized. Coder-capable architecture also what stage 6 needs (scaled up to `Qwen2.5-Coder-7B-Instruct` once stage 5 adds GPU backends (CUDA and Metal) and 4-bit weights).
 
 ```text
 GPT-2 (stage 2)                      Llama-style (stage 3)
@@ -293,7 +293,7 @@ f32 weights ─▶ ║ (offline)  ║ ─▶ ║ + f32 scales    ║ ─▶ ║ 
 - GQA needs each KV head broadcast to its group of query heads.
 - Read `config.json` for remaining deltas (tied embeddings, biases, norm epsilon) instead of assuming.
 
-**Needs:** stage 2 (loader, `Backend`, KV cache), stage 1 generalized. **Feeds:** stage 4, stage 5 (Metal kernels and 4-bit weights), stage 6 (model worth driving).
+**Needs:** stage 2 (loader, `Backend`, KV cache), stage 1 generalized. **Feeds:** stage 4, stage 5 (CUDA/Metal kernels and 4-bit weights), stage 6 (model worth driving).
 
 ---
 
@@ -371,49 +371,53 @@ Sessions borrow read-only weights, so many can exist at once. Cheap hook for ser
 
 ---
 
-## Stage 5: Metal backend and 4-bit quantization
+## Stage 5: GPU backends (CUDA in C++ via FFI, ported to Metal) and 4-bit quantization
 
-**What it is.** Move the forward pass onto Apple's GPU through Metal, and add 4-bit group quantization plus 16-bit floating-point KV cache. Placed before the coding harness for two reasons: (1) the core goal is measured systems work against `llama.cpp` and `mlx-lm`, and `mlx-lm` runs on the GPU; (2) a coding harness needs a capable coder model (`Qwen2.5-Coder-7B-Instruct`, ~4.2 GB at 4-bit) to finish real multi-step edits reliably, and 4-bit weights on Metal make 7B fast on unified memory instead of spending weeks fighting 0.5B capability limits.
+**What it is.** Move the forward pass onto the GPU in two steps, plus 4-bit group quantization and a 16-bit floating-point KV cache:
+
+1. **Primary (hand-built on a rented NVIDIA GPU): `CudaBackend` (`cuda` crate).** Write CUDA kernels in C++ (`.cu`), compile them into a static library, and call them from the Rust inference engine across an `extern "C"` FFI boundary (Rust drives the forward pass and calls into C++ via `Backend`, rather than C++ reaching back into Rust). This is the core GPU-systems artifact: discrete VRAM management, CUDA streams, Nsight Compute (`ncu`) profiling, and roofline tuning.
+2. **Secondary (ported for local Apple Silicon): `MetalBackend` (`metal` crate).** Once the CUDA kernels and op-by-op `CpuBackend` tests are verified, port those kernels over to Metal (AI-assisted translation checked against the exact same `CpuBackend` test suite) so `Qwen2.5-Coder-7B-Instruct` (~4.2 GB at 4-bit) runs fast locally on Apple unified memory for stage 6's coding harness and `mlx-lm` / `llama.cpp` comparisons.
 
 ```text
-┌────────────────────────────────────────────────┐
-│ Model forward pass (stages 2-3)                │
-└────────────────────────┬───────────────────────┘
-                         │  calls (device handles, one command buffer/step)
-                         ▼
-┌────────────────────────────────────────────────┐
-│ trait Backend (backend crate)                  │
-│ matmul · rmsnorm · rope · softmax · attention  │
-└───────────┬────────────────────────┬───────────┘
-            ▼                        ▼
-  ┌──────────────────┐     ╔══════════════════╗
-  │ CpuBackend       │     ║ MetalBackend     ║
-  │ (reference)      │ ◀─▶ ║ (GPU kernels)    ║
-  └──────────────────┘     ╚══════════════════╝
-    outputs compared op by op in tests
+┌────────────────────────────────────────────────────────────────┐
+│ Model forward pass (stages 2-3)                                │
+└───────────────────────────────┬────────────────────────────────┘
+                                │  calls (device handles, one step scope)
+                                ▼
+┌────────────────────────────────────────────────────────────────┐
+│ trait Backend (backend crate)                                  │
+│ matmul · rmsnorm · rope · softmax · attention                  │
+└───────────────┬────────────────────────────────┬───────────────┘
+                ▼                                ▼
+  ┌──────────────────────────┐     ╔═════════════════════════════╗
+  │ CpuBackend               │     ║ CudaBackend (C++ / CUDA FFI)║
+  │ (reference)              │ ◀─▶ ║   └─▶ MetalBackend (port)   ║
+  └──────────────────────────┘     ╚═════════════════════════════╝
+                 outputs compared op by op in tests
 ```
 
-**Why `Backend` changes here.** Today's `Backend` takes host slices (`&[f32]`) and returns owned `Vec<f32>`, while `Matrix` holds CPU-packed bytes and `KvCache` appends on the CPU. Running Metal behind that host-slice signature would submit and synchronize ~200 command buffers per decoded token, making the GPU slower than the CPU path. Step 0 of this stage splits `backend` into its own crate and redesigns `Backend` around backend-owned handles (`type Tensor`, `type Weight`, `type Cache`), a per-step command-buffer scope (`begin_step` / `finish_step`), and optional default fused methods (such as `add_rmsnorm` and fused `rope` + cache append) that `CpuBackend` inherits from its primitives while `MetalBackend` overrides with single fused shaders. That keeps one shared `Gpt2<B>` and `Llama<B>` implementation verified op-by-op against `CpuBackend` while encoding an entire forward pass into one Metal command buffer.
+**Why `Backend` changes here.** Today's `Backend` takes host slices (`&[f32]`) and returns owned `Vec<f32>`, while `Matrix` holds CPU-packed bytes and `KvCache` appends on the CPU. Behind that host-slice signature, every op would copy across PCIe and synchronize CUDA streams (or submit ~200 Metal command buffers) per decoded token, making the GPU slower than the CPU path. Step 0 of this stage splits `backend` into its own crate and redesigns `Backend` around backend-owned handles (`type Tensor`, `type Weight`, `type Cache`), a per-step scope (`begin_step` / `finish_step`), and optional default fused methods (such as `add_rmsnorm` and fused `rope` + cache append) that `CpuBackend` inherits from its primitives while GPU backends override with single fused kernels. Explicit upload/download at step boundaries lets `CudaBackend` keep weights and KV cache resident in discrete VRAM across stream launches while `MetalBackend` shares unified memory and encodes an entire forward pass into one command buffer, all behind one `Gpt2<B>` and `Llama<B>` implementation verified op-by-op against `CpuBackend`.
 
 **Scope**
 
-- **Crate split and handle-based `Backend`:** move `Backend`, tensor/weight types, and `CpuBackend` into a `backend` crate so `metal` never depends on model code ([Crate map](#crate-map)).
-- **Metal kernels:** matrix-vector kernel for decode, tiled matrix-matrix kernel for prefill, fused RMSNorm/RoPE/SwiGLU, attention over GPU-resident KV cache. Weights memory-mapped and shared through Apple unified memory.
-- **Rollout order:** (1) bring up Metal in 32-bit floating-point matching `CpuBackend` within `1e-4`; (2) add Metal 8-bit integer reusing stage 3's verified weights and tune decode to the GPU memory-bandwidth roofline (apples-to-apples CPU vs Metal comparison); (3) add 4-bit group quantization (symmetric 32-element blocks, `Q4_0`-style) with a tiny scalar CPU dequantizer for unit tests and dequantization inside the Metal kernels — halving decode memory traffic again relative to int8 so `Qwen2.5-Coder-7B-Instruct` (~4.2 GB) runs fast on unified memory while `0.5B` stays for fast unit and regression tests.
+- **Crate split and handle-based `Backend`:** move `Backend`, tensor/weight/cache handles, and `CpuBackend` into a `backend` crate so `cuda` and `metal` never depend on model code ([Crate map](#crate-map)).
+- **C++ CUDA kernels + Rust FFI (`cuda` crate):** matrix-vector kernel for decode, tiled matrix-matrix kernel for prefill, fused RMSNorm/RoPE/SwiGLU, attention over GPU-resident KV cache. Compiled via `build.rs` (`nvcc`/C++), exposed through a narrow `extern "C"` C ABI (opaque device handles, explicit error codes, stream handle), and wrapped in safe Rust (`Drop` releases device allocations; never unwind panics across FFI).
+- **Rollout order (CUDA first, then Metal port):** (1) bring up `CudaBackend` in 32-bit floating-point matching `CpuBackend` within `1e-4`; (2) add 8-bit integer reusing stage 3's verified weights and tune decode to the NVIDIA GPU memory-bandwidth roofline using Nsight Compute (`ncu`); (3) add 4-bit group quantization (symmetric 32-element blocks, `Q4_0`-style) with a tiny scalar CPU dequantizer for unit tests and in-kernel dequantization; (4) port the verified kernels to `MetalBackend` (`metal` crate) against the same `Backend` op-by-op tests so `Qwen2.5-Coder-7B-Instruct` (~4.2 GB) runs locally on Apple unified memory while `0.5B` stays for fast unit and regression tests.
 - **Multi-shard loading and quantized weight cache:** support multi-file sharded safetensors checkpoints for `7B` and cache quantized 4-bit weights once on disk so startup stays sub-second.
 - **16-bit floating-point KV cache:** halves long-context memory and attention bandwidth before stage 6 feeds multi-kilotoken repository context into a coding session.
 
 **Done when**
 
-- Every Metal op matches `CpuBackend` within float32/quantization tolerance in unit tests; full forward pass matches on GPT-2 and Qwen.
+- Every `CudaBackend` and `MetalBackend` op matches `CpuBackend` within float32/quantization tolerance in unit tests; full forward pass matches on GPT-2 and Qwen.
 - 4-bit accuracy (top-1 agreement and perplexity on `eval_int8`-style benchmark) reported alongside f32 and int8.
-- Benchmarks report CPU vs Metal tok/s, share of the Apple Silicon GPU memory-bandwidth roofline, and head-to-head numbers against `llama.cpp` and `mlx-lm` on `Qwen2.5-Coder-0.5B` and `Qwen2.5-Coder-7B-Instruct`.
+- Benchmarks report CPU vs CUDA (and Metal) tok/s, share of the GPU memory-bandwidth roofline (with Nsight Compute metrics on CUDA), and head-to-head numbers against `llama.cpp` (CUDA and Metal) and `mlx-lm` (Metal) on `Qwen2.5-Coder-0.5B` and `Qwen2.5-Coder-7B-Instruct`.
 
 **Watch for**
 
-- Kernel correctness against CPU reference before fusing or tuning threadgroup layouts.
-- Per-op command-buffer dispatch overhead (encode whole forward pass into one command buffer; avoid host stalls mid-layer).
-- Unsafe FFI and Metal buffer lifetimes across unified memory.
+- Kernel correctness against `CpuBackend` before fusing or tuning block/threadgroup layouts.
+- **Rust ↔ C++ FFI hazards:** panics crossing `extern "C"` (UB), mismatched `#[repr(C)]` struct padding, leaked device memory on error paths, host/device pointer mix-ups, and unchecked CUDA error returns.
+- **CUDA kernel hazards:** missing stream ordering or synchronization, uncoalesced global memory reads, shared-memory bank conflicts, and silent precision loss in quantization scaling factors.
+- **CUDA → Metal port differences:** discrete VRAM + streams vs unified memory + single command-buffer encoding (avoid per-op host stalls), and re-checking tile sizes / occupancy on Metal instead of assuming CUDA tuning transfers directly.
 
 **Needs:** stages 2-4. **Feeds:** stage 6 (fast, capable local coder model), stage 7 (GPU-backed serving or speculative decoding).
 
@@ -421,7 +425,7 @@ Sessions borrow read-only weights, so many can exist at once. Cheap hook for ser
 
 ## Stage 6: Coding harness
 
-**What it is.** Stateful agent control loop around the local model: read task, call constrained tools, inspect verified tool output, repeat until done. Drives stage 4's `Session` and `Sampler` directly (backed by stage 5's fast Metal + 4-bit local model). Starts only after the inference pipeline and local coder model are fast and verified.
+**What it is.** Stateful agent control loop around the local model: read task, call constrained tools, inspect verified tool output, repeat until done. Drives stage 4's `Session` and `Sampler` directly (backed by stage 5's fast 4-bit GPU model (Metal port locally, or CUDA on an NVIDIA host)). Starts only after the inference pipeline and local coder model are fast and verified.
 
 ```text
               user task
@@ -465,7 +469,7 @@ Sessions borrow read-only weights, so many can exist at once. Cheap hook for ser
 
 **Done when**
 
-- Passes the fixed small-task evaluation suite on the local Metal + 4-bit model, with metrics reported (pass rate, tokens, wall time).
+- Passes the fixed small-task evaluation suite on the 4-bit GPU model (local Metal port), with metrics reported (pass rate, tokens, wall time).
 - Multi-turn runs reuse the KV cache prefix instead of re-prefilling history from scratch.
 - Never overflows the context window; malformed or failing tool calls recover cleanly in the loop.
 
@@ -526,21 +530,21 @@ Cheaper first variant: prompt lookup decoding. No draft model: match the last fe
 
 ## Stage 7: Graph IR and operator fusion (optional)
 
-**What it is.** Today each op = separate `Backend` call that writes its output to memory for next op to read back. Fusion = one kernel doing several ops. This stage describes model as graph, rewrites graph, runs result. Needs stage 6 option A.
+**What it is.** Today each op = separate `Backend` call that writes its output to memory for next op to read back. Fusion = one kernel doing several ops. This stage describes model as graph, rewrites graph, runs result. Needs stage 5.
 
 ```text
 ┌────────────┐    ╔══════════╗    ╔═════════════╗    ┌──────────────┐
-│ Model code │ ─▶ ║ Graph IR ║ ─▶ ║ Fusion pass ║ ─▶ │ MetalBackend │
+│ Model code │ ─▶ ║ Graph IR ║ ─▶ ║ Fusion pass ║ ─▶ │ CudaBackend  │
 └────────────┘    ╚══════════╝    ╚═════════════╝    └──────────────┘
 ```
 
-**Check before starting.** Profile Metal prefill and decode per op. Build only if non-matmul ops plus dispatch overhead take meaningful share of time. On CPU decode share is small ([Performance ceiling](DEVELOPMENT_NOTES.md#performance-ceiling)).
+**Check before starting.** Profile GPU (CUDA / Metal) prefill and decode per op. Build only if non-matmul ops plus dispatch overhead take meaningful share of time. On CPU decode share is small ([Performance ceiling](DEVELOPMENT_NOTES.md#performance-ceiling)).
 
 **Scope**
 
 - Intermediate representation: list of ops, each value defined once (static single assignment), built from Rust model code.
 - One pass first: fuse root mean square normalization, residual add and SwiGLU with their neighbours.
-- Lower fused ops to Metal kernels.
+- Lower fused ops to CUDA kernels (only port fused ops to Metal if local profiling justifies maintaining both).
 
 **Done when**
 
@@ -550,8 +554,7 @@ Cheaper first variant: prompt lookup decoding. No draft model: match the last fe
 **Left out**
 
 - PyTorch FX or ONNX import: model already lives in Rust.
-- CUDA: no NVIDIA hardware.
-- 8-bit floating-point weights: no hardware support on M3.
+- 8-bit floating-point weights: out of scope for now (no hardware support on Apple M3 for the local Metal port; revisit only on Ada/Hopper NVIDIA hosts).
 - Dead-code elimination, algebraic simplification: hand-built graph has little to remove. Matter for imported graphs.
 - 4-bit weights: separate quantization work, needs no graph.
 
@@ -559,7 +562,7 @@ Cheaper first variant: prompt lookup decoding. No draft model: match the last fe
 
 ## Crate map
 
-Workspace under `crates/`, split by side, not stage. Text side (`tokenizer`) and ids side (`inference`) meet only in crates using both. Model side (`inference`) and hardware side (`backend`, `metal`) meet only at the `Backend` trait. These boundaries sit where data representation changes, so they survive plan changes.
+Workspace under `crates/`, split by side, not stage. Text side (`tokenizer`) and ids side (`inference`) meet only in crates using both. Model side (`inference`) and hardware side (`backend`, `cuda`, `metal`) meet only at the `Backend` trait. These boundaries sit where data representation changes, so they survive plan changes.
 
 - New crate when dependencies, platform or artifact kind change, and only once a second consumer or implementation exists. Until then a module; promoting later is a `git mv`.
 - Every boundary is a public API to maintain. Return types are the real commitment: arguments can loosen later (`Vec<Vec<u8>>` to `impl IntoIterator<Item = impl AsRef<[u8]>>`) without breaking callers, return types cannot.
@@ -570,24 +573,25 @@ Workspace under `crates/`, split by side, not stage. Text side (`tokenizer`) and
 | `tokenizer` (exists)      | 1, 3, 6             | Text side: trainer, encoder, decoder, specials, GPT-2 and `tokenizer.json` loaders, Qwen's ChatML prompt, baselines. Later: id-to-bytes table, other chat templates                                                                                                                                            | Foundation. Only `fancy-regex`, plus `serde_json` for `tokenizer.json`                                                                                   |
 | `tokenizer-cli` (exists)  | 1                   | Demo and comparison report                                                                                                                                                                                                                                                                                     | Binary, display only                                                                                                                                     |
 | `inference`               | 2, 3, 4, 7A         | Ids side: safetensors loader, GPT-2 and Llama forward passes, KV cache, int8, `Session`, `Sampler`, `LogitProcessor`, `StopCondition` (byte-matched stop strings), grammar masks, generate loop (ids in, ids out), later the batching scheduler. `Backend` and `CpuBackend` as a module until `backend` splits | No tokenizer dependency. Ids in and out is also what tok/s benchmarks measure                                                                            |
-| `backend`                 | 5                   | `Backend` trait (handle-based), tensor/weight/cache types, `CpuBackend`, split from `inference` when `metal` starts                                                                                                                                                                                            | `inference` and `metal` depend on it, not on each other: model edits do not rebuild `metal`, Metal tests compare against `CpuBackend` without model code |
-| `metal`                   | 5                   | `MetalBackend` (GPU kernels, 4-bit dequantization, f16 KV cache)                                                                                                                                                                                                                                               | `unsafe`, Metal bindings, shaders, macOS only. Depends on `backend` only                                                                                 |
+| `backend`                 | 5                   | `Backend` trait (handle-based), tensor/weight/cache types, `CpuBackend`, split from `inference` when GPU backends start                                                                                                                                                                     | `inference`, `cuda`, and `metal` depend on it, not on each other: model edits do not rebuild GPU crates, and CUDA/Metal tests compare against `CpuBackend` without model code    |
+| `cuda`                    | 5                   | `CudaBackend` (C++ CUDA `.cu` kernels, `build.rs`, `extern "C"` FFI wrapper, 4-bit dequantization, f16 KV cache)                                                                                                                                                                             | `unsafe`, C++/CUDA toolchain (`nvcc`), NVIDIA hosts only. Depends on `backend` only                                                                                                |
+| `metal`                   | 5                   | `MetalBackend` (Metal shaders ported from `cuda`, 4-bit dequantization, f16 KV cache)                                                                                                                                                                                                        | `unsafe`, Metal bindings, shaders, macOS only. Depends on `backend` only                                                                                                           |
 | `harness`                 | 6                   | Append-only context builder, tool-call parsing, tools, evaluation suite, agent loop.                                                                                                                                                                                                                           | Uses `tokenizer` and `inference`. Agent code stays out of the inference path                                                                             |
 | `server`                  | 7A                  | axum handler, request channel, SSE                                                                                                                                                                                                                                                                             | Uses `tokenizer` and `inference`. Async runtime. Batching scheduler stays in `inference` (needs KV internals)                                            |
 | Grammar (unnamed)         | 4, only if it grows | Grammar compiler, token-mask engine                                                                                                                                                                                                                                                                            | Needs neither model nor tokenizer, like llguidance's separate [`toktrie`](https://docs.rs/toktrie)                                                       |
 | Python bindings (unnamed) | any                 | PyO3 wrapper for benchmarking (see README)                                                                                                                                                                                                                                                                     | `cdylib` and pyo3                                                                                                                                        |
 
 ```text
-            backend   (Backend trait, tensor/cache handles, CpuBackend)
-             ▲     ▲
-             │     │
-     inference     metal   (stage 5)
-             ▲
-             │
+                 backend   (Backend trait, tensor/cache handles, CpuBackend)
+              ▲     ▲     ▲
+              │     │     │
+      inference   cuda   metal   (stage 5: CUDA C++ FFI -> Metal port)
+              ▲
+              │
 tokenizer-cli · harness · server   (encode, run inference, streaming decode)
-             │
-             ▼
-         tokenizer
+              │
+              ▼
+          tokenizer
 ```
 
 Arrows point at the dependency. `inference` and `tokenizer` never point at each other.
@@ -614,7 +618,8 @@ Where the crate map rests on a prediction. Raise each when its stage starts, bef
 | 4           | `KvCache` rollback and cloning (`truncate(len)`, `Clone`)                                                                                                                          | Append-only cache blocks single-user prefix reuse across stage 6 coding turns, forked worker sessions, and speculative rollback without adding paged blocks         |
 | 4           | `Session` returning logits for all `k` new tokens on demand, not only the last row                                                                                                 | Speculative verification (such as Prompt Lookup Decoding) needs logits at every verified position in one pass                                                       |
 | 4           | Grammar jump-forward hook (optional forced byte run outside `LogitProcessor`)                                                                                                      | Mask-only `LogitProcessor` decodes fixed tool-call syntax one token at a time instead of prefilling forced runs in one shot                                         |
-| 5, at start | `backend` split and handle-based `Backend` redesign (`type Tensor`, `type Weight`, `type Cache`)                                                                                   | Keeping today's `&[f32] -> Vec<f32>` trait forces ~200 Metal command-buffer submissions and host syncs per token, making GPU slower than CPU                        |
+| 5, at start | `backend` split and handle-based `Backend` redesign (`type Tensor`, `type Weight`, `type Cache`)                                                                                   | Keeping today's `&[f32] -> Vec<f32>` trait forces per-op host/device copies and stream syncs on CUDA (~200 command-buffer stalls on Metal) per token, making GPU slower than CPU |
+| 5, at start | C++/CUDA build isolation and C ABI boundary (`cuda` crate excluded/gated on macOS; opaque device handles, explicit error codes, no panics across `extern "C"`)                     | Unconditional `nvcc` build scripts break local macOS builds, and unwinding or mismatched structs across `extern "C"` cause undefined behavior                                      |
 | 6, 7A       | Text wiring repeated in `harness` and `server`                                                                                                                                     | `engine` if past a few calls                                                                                                                                        |
 
 ---
@@ -623,10 +628,10 @@ Where the crate map rests on a prediction. Raise each when its stage starts, bef
 
 | Constraint                                                                                                                                       | Set in  | Pays off in     | Why                                                                                                  |
 | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------- | --------------- | ---------------------------------------------------------------------------------------------------- |
-| Tensor ops (matmul, RMSNorm, RoPE, softmax, attention) behind `Backend` trait. CPU path stays correctness reference (logits within ~1e-4 of HF). | Stage 2 | Stage 5 (Metal) | GPU backend must be swappable and checkable against CPU one (trait moves to device handles in 5).    |
+| Tensor ops (matmul, RMSNorm, RoPE, softmax, attention) behind `Backend` trait. CPU path stays correctness reference (logits within ~1e-4 of HF). | Stage 2 | Stage 5 (CUDA / Metal) | GPU backend must be swappable and checkable against CPU one (trait moves to device handles in 5).    |
 | `Session` supports many concurrent sessions, incremental delta prefill, and `truncate` from start.                                               | Stage 4 | Stages 6, 7     | Prefix reuse across coding turns, forked workers, serving, and speculative rollback without rewrite. |
 | Tokenizer takes vocabulary, merges, pre-tokenizer pattern as data, not constants.                                                                | Stage 1 | Stage 3         | Llama 3 and Qwen ship own.                                                                           |
 | Tokenizer exposes id-to-bytes table, streaming-safe decode, and `allowed_special` policy before untrusted input.                                 | Stage 1 | Stages 4, 6, 7  | Grammar masks, stop strings, SSE streaming, and safe tool-output tokenization.                       |
 | Reference tokenizers and models = test oracles only, never in code path under test.                                                              | All     | All             | Keeps from-scratch rule honest.                                                                      |
-| `inference` never depends on `tokenizer`; takes id-to-bytes table and end-of-sequence id as data.                                                | Stage 2 | Stages 4, 5     | Tokenizer edits never rebuild model or `metal`.                                                      |
+| `inference` never depends on `tokenizer`; takes id-to-bytes table and end-of-sequence id as data.                                                | Stage 2 | Stages 4, 5     | Tokenizer edits never rebuild model, `cuda`, or `metal`.                                             |
 | Sampling is a separate call after the forward pass.                                                                                              | Stage 4 | Stage 5         | CPU builds grammar mask during GPU forward pass.                                                     |

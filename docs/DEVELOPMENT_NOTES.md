@@ -2,7 +2,9 @@
 
 AI authored
 
-Why the code is built the way it is: reasoning, cost, measured baselines. Structure and data flow: [ARCHITECTURE.md](ARCHITECTURE.md). Plan and open decisions: [ROADMAP.md](ROADMAP.md). Deep dives: [CHARS_VS_BYTES.md](CHARS_VS_BYTES.md), [I32_VS_U32.md](I32_VS_U32.md). Rust mechanics: [RUST_NOTES.md](RUST_NOTES.md).
+Notes on the implementation and questions ai noted about it
+
+Why the code is built the way it is: reasoning, cost, measured baselines. Plan and open decisions: [ROADMAP.md](ROADMAP.md). Deep dives: [CHARS_VS_BYTES.md](CHARS_VS_BYTES.md), [I32_VS_U32.md](I32_VS_U32.md). Rust mechanics: [RUST_NOTES.md](RUST_NOTES.md).
 
 ## Stage 1: byte-level BPE
 
@@ -212,4 +214,4 @@ Float32 Qwen and GPT-2 decode are the same story at 86% and 85% of their rooflin
 - Tasks that claim a fixed number of rows instead of bytes in decode: 14 KB tasks reach 80 GB/s, 256 KB ones about 105.
 - Thread priority classes: no change in any ceiling.
 
-**Left, each with its bound.** Weight prefetch from a background thread with a redesigned pool: at most 5% of decode. Packing the float32 layout the way int8 is: at most 3% of float32 decode, and a large change. Fusing activation quantization into the op before it: about 1 ms of prefill. A prefill-specific attention kernel: about 0.8 ms. None is a missing piece of understanding, each is a few percent, and what is left is the shape of the memory system and the instruction mix, not the code. Further than this on one chip needs the GPU, which is the Metal stage in [ROADMAP.md](ROADMAP.md).
+**Left, each with its bound.** Weight prefetch from a background thread with a redesigned pool: at most 5% of decode. Packing the float32 layout the way int8 is: at most 3% of float32 decode, and a large change. Fusing activation quantization into the op before it: about 1 ms of prefill. A prefill-specific attention kernel: about 0.8 ms. None is a missing piece of understanding, each is a few percent, and what is left is the shape of the memory system and the instruction mix, not the code. Further than this on one chip needs the GPU, which is the GPU backend stage in [ROADMAP.md](ROADMAP.md).
