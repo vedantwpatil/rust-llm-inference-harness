@@ -16,7 +16,7 @@ pub fn transformer_block(input: &[f32], weights: &Tensors, layer: usize) -> Vec<
     let attn_weight = layer_values(weights, layer, "attn.c_attn.weight");
     let attn_bias = layer_values(weights, layer, "attn.c_attn.bias");
     let qkv = ops::matmul(&ln_1, attn_weight, attn_bias, width, 3 * width);
-    let attn = ops::causal_attention(&qkv, width, n_heads);
+    let attn = ops::causal_attention_cached(&qkv, &mut Vec::new(), &mut Vec::new(), width, n_heads);
 
     let attn_proj_weight = layer_values(weights, layer, "attn.c_proj.weight");
     let attn_proj_bias = layer_values(weights, layer, "attn.c_proj.bias");
@@ -44,7 +44,7 @@ pub fn forward_hidden(weights: &Tensors, ids: &[u32]) -> Vec<f32> {
     let (wte_shape, wte) = &weights["wte.weight"];
     let (_, wpe) = &weights["wpe.weight"];
     let width = wte_shape[1];
-    let mut hidden = ops::embed(wte, wpe, ids, width);
+    let mut hidden = ops::embed(wte, wpe, ids, width, 0);
 
     for layer in 0..12 {
         hidden = transformer_block(&hidden, weights, layer);
@@ -187,10 +187,7 @@ mod tests {
         let want = ids_from(reference, "greedy_ids");
 
         assert_eq!(generate_greedy(model, &prompt, 0), prompt);
-        assert_eq!(
-            generate_greedy(model, &prompt, 2),
-            want[..prompt.len() + 2]
-        );
+        assert_eq!(generate_greedy(model, &prompt, 2), want[..prompt.len() + 2]);
     }
 
     #[test]

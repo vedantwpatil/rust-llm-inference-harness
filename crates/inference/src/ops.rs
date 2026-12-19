@@ -1,9 +1,9 @@
-pub fn embed(wte: &[f32], wpe: &[f32], ids: &[u32], w: usize) -> Vec<f32> {
+pub fn embed(wte: &[f32], wpe: &[f32], ids: &[u32], w: usize, past_len: usize) -> Vec<f32> {
     let mut final_vec: Vec<f32> = Vec::new();
-    for (pos, &id) in ids.iter().enumerate() {
+    for (local_sen_pos, &id) in ids.iter().enumerate() {
         let t = id as usize;
         let token_start = t * w;
-        let position_start = pos * w;
+        let position_start = (local_sen_pos + past_len) * w;
 
         let token_row = &wte[token_start..token_start + w];
         let position_row = &wpe[position_start..position_start + w];
@@ -90,12 +90,20 @@ pub fn softmax(scores: &[f32]) -> Vec<f32> {
     out
 }
 
-pub fn causal_attention(qkv: &[f32], width: usize, n_heads: usize) -> Vec<f32> {
+pub fn causal_attention_cached(
+    qkv: &[f32],
+    cached_keys: &mut Vec<f32>,
+    cached_values: &mut Vec<f32>,
+    width: usize,
+    n_heads: usize,
+) -> Vec<f32> {
     assert!(
         width > 0
             && n_heads > 0
             && width.is_multiple_of(n_heads)
             && qkv.len().is_multiple_of(3 * width)
+            && cached_keys.len() == cached_values.len()
+            && cached_keys.len().is_multiple_of(width)
     );
 
     let row_stride = 3 * width;
@@ -103,16 +111,23 @@ pub fn causal_attention(qkv: &[f32], width: usize, n_heads: usize) -> Vec<f32> {
     let token_count = qkv.len() / row_stride;
     let mut output = vec![0.0; token_count * width];
     let scale = (head_width as f32).sqrt();
+    let past_len = cached_keys.len() / width;
+
+    for row in qkv.chunks_exact(row_stride) {
+        cached_keys.extend_from_slice(&row[width..2 * width]);
+        cached_values.extend_from_slice(&row[2 * width..3 * width]);
+    }
 
     for query_pos in 0..token_count {
         for head in 0..n_heads {
+            let abs_pos = past_len + query_pos;
             let index = query_pos * row_stride + head * head_width;
             let query = &qkv[index..index + head_width];
 
             let mut scores = Vec::new();
-            for key_pos in 0..=query_pos {
-                let key_start = key_pos * row_stride + width + head * head_width;
-                let key = &qkv[key_start..key_start + head_width];
+            for key_pos in 0..=abs_pos {
+                let key_start = key_pos * width + head * head_width;
+                let key = &cached_keys[key_start..key_start + head_width];
 
                 let mut dot = 0.0;
                 for slot in 0..head_width {
@@ -123,9 +138,9 @@ pub fn causal_attention(qkv: &[f32], width: usize, n_heads: usize) -> Vec<f32> {
             let weights = softmax(&scores);
 
             let out_start = query_pos * width + head * head_width;
-            for (key_pos, &weight) in weights.iter().enumerate().take(query_pos + 1) {
-                let value_start = key_pos * row_stride + 2 * width + head * head_width;
-                let value = &qkv[value_start..value_start + head_width];
+            for (key_pos, &weight) in weights.iter().enumerate() {
+                let value_start = key_pos * width + head * head_width;
+                let value = &cached_values[value_start..value_start + head_width];
                 for slot in 0..head_width {
                     output[out_start + slot] += weight * value[slot];
                 }
@@ -196,8 +211,13 @@ mod tests {
             9., 10., 11., 12.,
         ];
         assert_eq!(
-            embed(&wte, &wpe, &[2, 0], 4),
+            embed(&wte, &wpe, &[2, 0], 4, 0),
             [31., 33., 35., 37., 15., 17., 19., 21.]
+        );
+        assert_eq!(embed(&wte, &wpe, &[0], 4, 1), [15., 17., 19., 21.]);
+        assert_eq!(
+            embed(&wte, &wpe, &[0, 1], 4, 1),
+            [15., 17., 19., 21., 29., 31., 33., 35.]
         );
     }
 
@@ -212,7 +232,7 @@ mod tests {
         // the fixture stores ids as f32
         let ids: Vec<u32> = reference["ids"].1.iter().map(|&x| x as u32).collect();
 
-        let got = embed(wte, wpe, &ids, shape[1]);
+        let got = embed(wte, wpe, &ids, shape[1], 0);
         let want = &reference["embed"].1;
 
         assert_eq!(got.len(), want.len());
@@ -339,13 +359,43 @@ mod tests {
             1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 2.0, 0.0, 10.0, 20.0, 30.0, 40.0, //
             2.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 50.0, 60.0, 70.0, 80.0,
         ];
-        let got = causal_attention(&qkv, 4, 2);
+        let got = causal_attention_cached(&qkv, &mut Vec::new(), &mut Vec::new(), 4, 2);
         let want = [
             10.0, 20.0, 30.0, 40.0, //
             42.17719, 52.17719, 37.82281, 47.82281,
         ];
         assert_eq!(got.len(), want.len());
         for (a, b) in got.iter().zip(want) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn causal_attention_cached_incremental_toy() {
+        let qkv = [
+            1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 2.0, 0.0, 10.0, 20.0, 30.0, 40.0, //
+            2.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 50.0, 60.0, 70.0, 80.0,
+        ];
+        let want = [
+            10.0, 20.0, 30.0, 40.0, //
+            42.17719, 52.17719, 37.82281, 47.82281,
+        ];
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+
+        let out0 = causal_attention_cached(&qkv[..12], &mut keys, &mut values, 4, 2);
+        assert_eq!(keys.len(), 4);
+        assert_eq!(values.len(), 4);
+        assert_eq!(out0.len(), 4);
+        for (a, b) in out0.iter().zip(&want[..4]) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+
+        let out1 = causal_attention_cached(&qkv[12..], &mut keys, &mut values, 4, 2);
+        assert_eq!(keys.len(), 8);
+        assert_eq!(values.len(), 8);
+        assert_eq!(out1.len(), 4);
+        for (a, b) in out1.iter().zip(&want[4..]) {
             assert!((a - b).abs() < 1e-4, "{a} vs {b}");
         }
     }
@@ -365,9 +415,54 @@ mod tests {
 
         let width = ln_shape[1];
         let qkv = matmul(ln_1, c_attn_w, c_attn_b, width, 3 * width);
-        let attn = causal_attention(&qkv, width, 12);
+        let attn = causal_attention_cached(&qkv, &mut Vec::new(), &mut Vec::new(), width, 12);
         let got = matmul(&attn, c_proj_w, c_proj_b, width, width);
 
+        assert_eq!(got.len(), want.len());
+        for (a, b) in got.iter().zip(want) {
+            assert!((a - b).abs() < 1e-4, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn causal_attention_cached_incremental_matches_reference() {
+        let Some((model, reference)) = gpt2_fixtures() else {
+            return;
+        };
+
+        let (ln_shape, ln_1) = &reference["block0.ln_1"];
+        let (_, c_attn_w) = &model["h.0.attn.c_attn.weight"];
+        let (_, c_attn_b) = &model["h.0.attn.c_attn.bias"];
+        let (_, c_proj_w) = &model["h.0.attn.c_proj.weight"];
+        let (_, c_proj_b) = &model["h.0.attn.c_proj.bias"];
+        let want = &reference["block0.attn"].1;
+
+        let width = ln_shape[1];
+        let row_stride = 3 * width;
+        let token_count = ln_shape[0];
+        assert!(token_count >= 3);
+
+        let qkv = matmul(ln_1, c_attn_w, c_attn_b, width, 3 * width);
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+
+        let split = token_count - 2;
+        let mut attn =
+            causal_attention_cached(&qkv[..split * row_stride], &mut keys, &mut values, width, 12);
+        for pos in split..token_count {
+            attn.extend(causal_attention_cached(
+                &qkv[pos * row_stride..(pos + 1) * row_stride],
+                &mut keys,
+                &mut values,
+                width,
+                12,
+            ));
+        }
+
+        assert_eq!(keys.len(), token_count * width);
+        assert_eq!(values.len(), token_count * width);
+
+        let got = matmul(&attn, c_proj_w, c_proj_b, width, width);
         assert_eq!(got.len(), want.len());
         for (a, b) in got.iter().zip(want) {
             assert!((a - b).abs() < 1e-4, "{a} vs {b}");
