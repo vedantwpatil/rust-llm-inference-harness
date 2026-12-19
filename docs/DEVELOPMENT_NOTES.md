@@ -119,6 +119,12 @@ On one core with data in cache `4,4,1` reaches about 113 GFLOP/s (the core's cei
 | plus parallel `gelu` and transpose                                               | about 2600         | about 185 to 193  | about 75%                |
 | plus the [performance-ceiling work](#performance-ceiling), prefill on 10 threads | about 3800         | about 215         | about 85%                |
 
+**From-scratch rebuild progression** (`cargo run --release -p inference --example bench`, 31-token prompt, 20 decoded tokens, 494.61 MB weights per decoded token):
+
+| Stage                                               | Prefill (tokens/s) | Decode (tokens/s) | Effective decode bandwidth |
+| --------------------------------------------------- | ------------------ | ----------------- | -------------------------- |
+| Naive scalar `[in, out]` matmul + KV cache (1 core) | 15.70              | 10.86             | 5.37 GB/s                  |
+
 Prefill is about 440 GFLOP/s (17.5 GFLOP for the prompt in about 40 ms). Decode matmul runs at about 107 GB/s of the roughly 120 GB/s probe, so what is left of the gap to the roofline is spread thin: `gelu` and attention take about 0.3 ms each of 5.3 ms, and each parallel region still pays a small wake-up and join cost.
 
 **Not done.** The residual adds are serial. Every `Backend` call allocates a fresh `Vec` for its output.
