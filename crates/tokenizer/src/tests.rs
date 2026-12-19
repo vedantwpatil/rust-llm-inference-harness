@@ -233,7 +233,10 @@ fn encode_ids_join_back_to_symbols() {
     let tok = toy_tokenizer();
     for text in ["the tokenizer", " caf\u{e9} \u{1F600}", "x", ""] {
         let ids = tok.encode(text);
-        let joined: String = ids.iter().map(|&id| tok.vocab[id as usize].as_str()).collect();
+        let joined: String = ids
+            .iter()
+            .map(|&id| tok.vocab[id as usize].as_str())
+            .collect();
         assert_eq!(joined, bytes_to_symbols(&tok.byte_symbols, text).concat());
     }
 }
