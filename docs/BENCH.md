@@ -29,6 +29,8 @@ Measured on 1 core via `cargo run --release -p inference --example bench` (31-to
 - **Why 16 peaked and needed `#[inline(never)]`:** in `dot_bench` (3,072 numbers inside level-1 cache), 16 accumulators peaked near 40 billion math operations per second (~13–14× faster than `.sum()`), while 32–128 got slower once cache reads saturated and register slots filled up (each core has 32 vector registers). In `bench`, merging (inlining) `dot` into `matmul_transposed` tripped the compiler's auto-vectorizer so half of every 16-number chunk fell back to 1-at-a-time additions; adding `#[inline(never)]` compiled `dot` on its own cleanly (3-run median `170.09` prefill / `109.10` decode tokens per second; range `164.97–174.80` / `105.63–118.15`, `52.24–58.44` gigabytes per second).
 - **Why decode rose ~13% over 8 accumulators (not 1.66×):** once the addition stall is gone, single-core main-memory bandwidth (`53.96` gigabytes per second toward the ~83 gigabytes per second single-thread ceiling) becomes the bottleneck.
 
+Interactive walkthrough: [single_core_pipeline.html](visuals/single_core_pipeline.html) (open in a browser to step through clock cycles and dependency chains).
+
 ### Stage 2 speed and roofline
 
 Decode reads every weight once per token (~2 math operations per byte), making it limited by memory speed (`tokens/sec = memory bandwidth / bytes read per token`): 494 megabytes of 32-bit floating-point weights (the word token embedding table, `wte`, counts once as the output projection) plus ~10 megabytes of key-value cache at 100 tokens.

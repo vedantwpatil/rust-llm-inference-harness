@@ -1,0 +1,1119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Single-Core Addition Pipeline Visualizer — Rust LLM Inference</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121826;
+      --panel-2: #171f30;
+      --border: #263248;
+      --text: #e6edf7;
+      --muted: #93a4bf;
+      --serial: #f97316;
+      --serial-soft: rgba(249, 115, 22, 0.16);
+      --danger: #ef4444;
+      --danger-soft: rgba(239, 68, 68, 0.16);
+      --acc8-a: #22d3ee;
+      --acc8-b: #10b981;
+      --acc8-soft: rgba(34, 211, 238, 0.14);
+      --acc16-c: #a78bfa;
+      --acc16-d: #f472b6;
+      --gold: #fbbf24;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 18px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      line-height: 1.45;
+      font-size: 14px;
+    }
+    .container {
+      max-width: 1080px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    header {
+      background: linear-gradient(135deg, #121a2c 0%, #101623 100%);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 20px;
+    }
+    h1 {
+      margin: 0 0 6px;
+      font-size: 19px;
+      letter-spacing: -0.01em;
+    }
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .panel {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .panel-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+    .panel-title {
+      font-size: 15px;
+      font-weight: 700;
+      margin: 0;
+    }
+    .panel-sub {
+      color: var(--muted);
+      font-size: 12px;
+      margin: 0;
+    }
+
+    /* Controls */
+    .controls-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 12px;
+      margin-bottom: 12px;
+    }
+    .btn-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .group-label {
+      color: var(--muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-right: 4px;
+    }
+    button {
+      background: #1d273b;
+      color: var(--text);
+      border: 1px solid #2e3d59;
+      border-radius: 7px;
+      padding: 5px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    button:hover { background: #26344f; }
+    button.active {
+      background: #0e4a61;
+      border-color: var(--acc8-a);
+      color: #ecfeff;
+    }
+    button.primary {
+      background: #0f766e;
+      border-color: #14b8a6;
+      color: #f0fdfa;
+    }
+    button.primary:hover { background: #0d9488; }
+
+    /* Tracks */
+    .tracks {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .track {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .track-header {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .track-name {
+      font-weight: 700;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+    }
+    .badge-serial { background: var(--serial-soft); color: #fdba74; border-color: rgba(249,115,22,0.4); }
+    .badge-acc8 { background: var(--acc8-soft); color: #67e8f9; border-color: rgba(34,211,238,0.4); }
+    .badge-acc16 { background: rgba(167,139,250,0.16); color: #ddd6fe; border-color: rgba(167,139,250,0.4); }
+
+    .counters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .counter-pill {
+      background: #0f1522;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 4px 8px;
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .counter-pill strong {
+      color: var(--text);
+      font-size: 12px;
+    }
+    .counter-pill.warn strong { color: #fca5a5; }
+    .counter-pill.good strong { color: #5eead4; }
+
+    /* Live Register Strip */
+    .reg-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .reg-box {
+      background: #0d1320;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-family: var(--mono);
+      font-size: 11px;
+      min-width: 190px;
+      flex: 1 1 200px;
+    }
+    .reg-box.locked {
+      border-color: rgba(239, 68, 68, 0.7);
+      background: rgba(239, 68, 68, 0.08);
+    }
+    .reg-box.ready {
+      border-color: rgba(16, 185, 129, 0.65);
+      background: rgba(16, 185, 129, 0.08);
+    }
+    .reg-box.active-vec {
+      border-color: rgba(34, 211, 238, 0.6);
+      background: rgba(34, 211, 238, 0.08);
+    }
+    .reg-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 3px;
+      font-weight: 700;
+    }
+    .reg-state-locked { color: #fca5a5; }
+    .reg-state-ready { color: #6ee7b7; }
+    .reg-state-vec { color: #67e8f9; }
+    .reg-expr {
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Timeline Gantt */
+    .timeline-wrap {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #0b101b;
+      padding: 8px;
+    }
+    .gantt {
+      display: grid;
+      gap: 4px;
+      min-width: 680px;
+      align-items: center;
+    }
+    .gantt-label {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--muted);
+      padding-right: 6px;
+      white-space: nowrap;
+    }
+    .gantt-cycle-head {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--muted);
+      text-align: center;
+      padding: 2px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .gantt-cycle-head.now {
+      color: var(--gold);
+      font-weight: 700;
+      background: rgba(251, 191, 36, 0.14);
+      border-radius: 4px 4px 0 0;
+    }
+    .cell {
+      height: 24px;
+      border-radius: 4px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--mono);
+      font-size: 9px;
+      border: 1px solid #1a2235;
+      background: #101625;
+      color: #475569;
+      position: relative;
+      overflow: hidden;
+      user-select: none;
+    }
+    .cell.now-col {
+      box-shadow: inset 0 0 0 1px rgba(251, 191, 36, 0.85);
+    }
+    .cell.future { opacity: 0.32; }
+    .cell.wait {
+      background: repeating-linear-gradient(
+        -45deg,
+        rgba(239, 68, 68, 0.16),
+        rgba(239, 68, 68, 0.16) 4px,
+        rgba(127, 29, 29, 0.28) 4px,
+        rgba(127, 29, 29, 0.28) 8px
+      );
+      border-color: rgba(239, 68, 68, 0.5);
+      color: #fca5a5;
+      font-weight: 700;
+    }
+    .cell.busy-serial {
+      background: rgba(249, 115, 22, 0.28);
+      border-color: rgba(249, 115, 22, 0.75);
+      color: #ffedd5;
+      font-weight: 700;
+    }
+    .cell.busy-v0 {
+      background: rgba(34, 211, 238, 0.24);
+      border-color: rgba(34, 211, 238, 0.75);
+      color: #cffafe;
+      font-weight: 700;
+    }
+    .cell.busy-v1 {
+      background: rgba(16, 185, 129, 0.24);
+      border-color: rgba(16, 185, 129, 0.75);
+      color: #d1fae5;
+      font-weight: 700;
+    }
+    .cell.busy-v2 {
+      background: rgba(167, 139, 250, 0.25);
+      border-color: rgba(167, 139, 250, 0.75);
+      color: #ede9fe;
+      font-weight: 700;
+    }
+    .cell.busy-v3 {
+      background: rgba(244, 114, 182, 0.24);
+      border-color: rgba(244, 114, 182, 0.75);
+      color: #fce7f3;
+      font-weight: 700;
+    }
+    .cell.reduce {
+      background: rgba(251, 191, 36, 0.22);
+      border-color: rgba(251, 191, 36, 0.75);
+      color: #fef3c7;
+      font-weight: 700;
+    }
+
+    .caption-note {
+      margin-top: 10px;
+      padding: 8px 11px;
+      border-left: 3px solid var(--acc8-a);
+      background: rgba(34, 211, 238, 0.06);
+      border-radius: 0 6px 6px 0;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    /* Panel 2: Dependency Graph */
+    .dep-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 12px;
+    }
+    .dep-card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px;
+    }
+    .dep-card h3 {
+      margin: 0 0 8px;
+      font-size: 13px;
+    }
+    .product-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .p-chip {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0d1320;
+      color: var(--muted);
+      cursor: pointer;
+    }
+    .p-chip.selected {
+      border-color: var(--gold);
+      background: rgba(251, 191, 36, 0.16);
+      color: #fef3c7;
+    }
+    .svg-box {
+      width: 100%;
+      overflow-x: auto;
+      background: #0b101b;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px;
+    }
+    .dep-explain {
+      margin-top: 10px;
+      font-size: 12px;
+      color: var(--muted);
+      background: #0d1320;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 11px;
+    }
+
+    /* Panel 3: Benchmarks */
+    .bench-layout {
+      display: grid;
+      grid-template-columns: 1.55fr 1fr;
+      gap: 12px;
+    }
+    @media (max-width: 820px) {
+      .bench-layout { grid-template-columns: 1fr; }
+    }
+    .bench-card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+    }
+    .bench-card h3 {
+      margin: 0 0 10px;
+      font-size: 13px;
+    }
+    .bar-row {
+      display: grid;
+      grid-template-columns: 185px 1fr 145px;
+      gap: 8px;
+      align-items: center;
+      padding: 6px 8px;
+      border-radius: 7px;
+      font-size: 12px;
+    }
+    .bar-row.highlight {
+      background: rgba(34, 211, 238, 0.1);
+      border: 1px solid rgba(34, 211, 238, 0.45);
+    }
+    .bar-label {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text);
+    }
+    .bar-track {
+      height: 16px;
+      background: #0b101b;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #0891b2, #22d3ee);
+    }
+    .bar-fill.serial { background: linear-gradient(90deg, #c2410c, #f97316); }
+    .bar-fill.best { background: linear-gradient(90deg, #059669, #34d399); }
+    .bar-fill.fma { background: linear-gradient(90deg, #6d28d9, #a78bfa); }
+    .bar-metrics {
+      font-family: var(--mono);
+      font-size: 11px;
+      text-align: right;
+      color: var(--muted);
+    }
+    .bar-metrics strong { color: var(--text); }
+    .diff-sub {
+      display: block;
+      font-size: 10px;
+      color: var(--muted);
+    }
+    .model-step {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #0d1320;
+      margin-bottom: 8px;
+      font-size: 12px;
+    }
+    .model-step strong { font-family: var(--mono); color: #67e8f9; }
+    .cmd-footer {
+      margin-top: 10px;
+      background: #0b101b;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: #a5f3fc;
+      display: flex;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Why Multiple Accumulators Unlock Parallelism Inside 1 Processor Core</h1>
+      <p class="subtitle">
+        Comparing left-to-right <code>.sum()</code> against independent accumulators in
+        <code>crates/inference/src/ops.rs</code> &middot; Measured on Apple M3 Max (single core)
+      </p>
+    </header>
+
+    <!-- Panel 1: Interactive Clock-Cycle Pipeline Simulator -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">1. Clock-Cycle Pipeline Simulator (1 Core, 16 Products p0..p15)</h2>
+        <p class="panel-sub">4 floating-point addition units inside one core</p>
+      </div>
+
+      <div class="controls-bar">
+        <div class="btn-group" id="mode-tabs">
+          <span class="group-label">View</span>
+          <button data-mode="race" class="active">Side-by-Side Race</button>
+          <button data-mode="serial">Serial (.sum())</button>
+          <button data-mode="acc8">8 Accumulators (v0, v1)</button>
+          <button data-mode="acc16">16 Accumulators (v0..v3)</button>
+        </div>
+
+        <div class="btn-group">
+          <button id="play-btn" class="primary">Pause</button>
+          <button id="prev-btn">-1 Cycle</button>
+          <button id="next-btn">+1 Cycle</button>
+          <button id="reset-btn">Reset</button>
+        </div>
+
+        <div class="btn-group">
+          <span class="group-label">Speed</span>
+          <button class="speed-btn" data-ms="800">0.5&times;</button>
+          <button class="speed-btn active" data-ms="400">1&times;</button>
+          <button class="speed-btn" data-ms="200">2&times;</button>
+          <span class="group-label" style="margin-left:6px;">Latency</span>
+          <button class="lat-btn" data-lat="2">2 cyc</button>
+          <button class="lat-btn active" data-lat="3">3 cyc</button>
+          <button class="lat-btn" data-lat="4">4 cyc</button>
+        </div>
+      </div>
+
+      <div class="tracks" id="tracks-container"></div>
+
+      <div class="caption-note">
+        <strong>Why loads and multiplies aren't the bottleneck:</strong> memory loads and 4-wide vector multiplies
+        (<code>fmul.4s</code>) have no loop-carried dependency between elements, so the core executes them ahead of time.
+        The stall shown above happens purely in the <strong>addition dependency chain</strong> when every product must wait
+        for the previous running total.
+      </div>
+    </section>
+
+    <!-- Panel 2: Interactive Dependency Graph -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">2. Dependency Graph: Why <code>.sum()</code> Forces Waiting</h2>
+        <p class="panel-sub">Click or hover a product p0..p7 to trace its dependency path</p>
+      </div>
+
+      <div class="product-chips" id="product-chips"></div>
+
+      <div class="dep-grid">
+        <div class="dep-card">
+          <h3 style="color:#fdba74;">Serial <code>.sum()</code>: 1 long chain</h3>
+          <div class="svg-box" id="serial-svg-box"></div>
+        </div>
+        <div class="dep-card">
+          <h3 style="color:#67e8f9;">8 Accumulators (<code>ops::dot</code>): 8 parallel chains</h3>
+          <div class="svg-box" id="acc8-svg-box"></div>
+        </div>
+      </div>
+
+      <div class="dep-explain" id="dep-explain">
+        Hover or click any product <code>p0..p7</code> above to inspect why <code>.sum()</code> serializes all additions onto <code>s0</code> while <code>ops::dot</code> keeps two 4-wide vector accumulators (<code>v0</code> and <code>v1</code>) independent until the very end.
+      </div>
+    </section>
+
+    <!-- Panel 3: Real Measured Benchmarks -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2 class="panel-title">3. Real Measured Benchmarks on This Apple M3 Max (1 Core)</h2>
+        <p class="panel-sub">3,072-element slices (12 kilobytes per slice, inside level-1 cache)</p>
+      </div>
+
+      <div class="bench-layout">
+        <div class="bench-card">
+          <h3><code>dot_bench</code> microbenchmark (single dot product throughput)</h3>
+          <div id="bench-bars"></div>
+        </div>
+
+        <div class="bench-card">
+          <h3>Full GPT-2 model decode on 1 core (<code>bench</code>)</h3>
+          <div class="model-step">
+            <div>Naive scalar <code>[in, out]</code> + key-value cache</div>
+            <div><strong>10.86</strong> tok/s <span class="diff-sub">5.37 GB/s</span></div>
+          </div>
+          <div class="model-step">
+            <div>Transposed <code>[out, in]</code> + key-value cache</div>
+            <div><strong>12.56</strong> tok/s <span class="diff-sub">6.21 GB/s</span></div>
+          </div>
+          <div class="model-step">
+            <div>8-accumulator <code>dot</code> + transposed weights</div>
+            <div><strong>96.88</strong> tok/s <span class="diff-sub">47.92 GB/s (7.7&times;)</span></div>
+          </div>
+          <div class="model-step" style="border-color: rgba(34,211,238,0.5); background: rgba(34,211,238,0.08);">
+            <div>16-accumulator <code>dot</code> (<code>#[inline(never)]</code>)</div>
+            <div><strong>109.10</strong> tok/s <span class="diff-sub">53.96 GB/s (8.7&times;)</span></div>
+          </div>
+          <p class="panel-sub" style="margin-top:8px;">
+            Once the serial addition stall is eliminated inside 1 core, decoding a single token reads
+            494.61 megabytes of weights — so <strong>memory bandwidth</strong> (one core ~83 gigabytes per second ceiling,
+            all cores ~125 gigabytes per second) becomes the next limit instead of arithmetic.
+          </p>
+        </div>
+      </div>
+
+      <div class="cmd-footer">
+        <span>Run it yourself: <code>cargo run --release -p inference --example dot_bench</code></span>
+        <span>Optional vector length: <code>cargo run --release -p inference --example dot_bench -- 768</code></span>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    window.__vizErrors = 0;
+    window.onerror = function () {
+      window.__vizErrors += 1;
+    };
+
+    (function () {
+      const BENCH_DATA = [
+        { name: "serial (.sum())",           ns: 0.7296, gflops: 2.74,  speedup: 1.00,  diff: "0.00e0",  kind: "serial", highlight: false },
+        { name: "acc_4  (1 vec reg)",        ns: 0.2493, gflops: 8.02,  speedup: 2.93,  diff: "3.46e-6", kind: "vec",    highlight: false },
+        { name: "acc_8  (2 vec regs)",       ns: 0.0894, gflops: 22.37, speedup: 8.16,  diff: "3.10e-6", kind: "vec",    highlight: false },
+        { name: "acc_16 (4 vec, ops::dot)",  ns: 0.0524, gflops: 38.15, speedup: 13.92, diff: "2.50e-6", kind: "best",   highlight: true  },
+        { name: "acc_8  + mul_add",          ns: 0.1215, gflops: 16.46, speedup: 6.00,  diff: "2.62e-6", kind: "fma",    highlight: false },
+        { name: "acc_16 + mul_add",          ns: 0.0637, gflops: 31.41, speedup: 11.46, diff: "2.03e-6", kind: "fma",    highlight: false }
+      ];
+
+      const STAGES_2 = ["Align", "Ready"];
+      const STAGES_3 = ["Align", "Add", "Ready"];
+      const STAGES_4 = ["Align", "Add1", "Add2", "Ready"];
+      function stageLabel(step, L) {
+        const list = L === 2 ? STAGES_2 : (L === 3 ? STAGES_3 : STAGES_4);
+        return list[step] || "Work";
+      }
+
+      // Build discrete cycle-accurate schedule for 16 products (p0..p15)
+      function buildSchedule(kind, L) {
+        const units = [[], [], [], []];
+        let totalCycles = 0;
+
+        if (kind === "serial") {
+          totalCycles = 16 * L;
+          for (let c = 0; c < totalCycles; c++) {
+            const p = Math.floor(c / L);
+            const stage = c % L;
+            const isWait = stage < L - 1 && p > 0;
+            units[0].push({
+              type: isWait ? "wait" : "busy-serial",
+              cls: "busy-serial",
+              label: isWait ? `WAIT s0` : `+p${p}`,
+              full: stage === L - 1 ? `+p${p} Ready` : (p === 0 ? `+p0 ${stageLabel(stage, L)}` : `WAIT: s0 locked`),
+              p,
+              stage,
+              completedAfter: stage === L - 1 ? p + 1 : p,
+              inFlight: 1,
+              isStalled: p > 0 && stage < L - 1,
+              s0Locked: stage < L - 1
+            });
+            for (let u = 1; u < 4; u++) {
+              units[u].push({ type: "idle", label: "idle" });
+            }
+          }
+          return { kind, title: "Serial .sum() (scalar chain on s0)", badge: "badge-serial", badgeText: "1 lane in flight", units, totalCycles, reduceCycle: null };
+        }
+
+        if (kind === "acc8") {
+          // 16 elements = 2 chunks of 8: chunk 0 on v0 (p0..p3) & v1 (p4..p7), chunk 1 on v0 (p8..p11) & v1 (p12..p15), plus final reduce
+          const chunkCycles = L;
+          const mainEnd = 2 * chunkCycles;
+          const reduceLen = L;
+          totalCycles = mainEnd + reduceLen;
+
+          for (let c = 0; c < totalCycles; c++) {
+            if (c < mainEnd) {
+              const chunk = Math.floor(c / chunkCycles);
+              const stage = c % chunkCycles;
+              const base = chunk * 8;
+              units[0].push({
+                type: "busy-v0",
+                label: `v0 +p${base}..${base + 3} (${stageLabel(stage, L)})`,
+                short: `v0:${stageLabel(stage, L)[0]}`,
+                chunk, stage, lanes: 4, doneDelta: stage === L - 1 ? 4 : 0
+              });
+              units[1].push({
+                type: "busy-v1",
+                label: `v1 +p${base + 4}..${base + 7} (${stageLabel(stage, L)})`,
+                short: `v1:${stageLabel(stage, L)[0]}`,
+                chunk, stage, lanes: 4, doneDelta: stage === L - 1 ? 4 : 0
+              });
+              units[2].push({ type: "idle", label: "idle" });
+              units[3].push({ type: "idle", label: "idle" });
+            } else {
+              const rStage = c - mainEnd;
+              units[0].push({
+                type: "reduce",
+                label: rStage === reduceLen - 1 ? "acc.sum() Ready" : "reduce v0+v1",
+                short: "sum",
+                stage: rStage
+              });
+              for (let u = 1; u < 4; u++) units[u].push({ type: "idle", label: "idle" });
+            }
+          }
+          return { kind, title: "8 Accumulators (v0 + v1)", badge: "badge-acc8", badgeText: "8 lanes in flight", units, totalCycles, reduceCycle: mainEnd };
+        }
+
+        // acc16: 16 elements in 1 batch across v0, v1, v2, v3 + final reduce
+        totalCycles = L + L;
+        for (let c = 0; c < totalCycles; c++) {
+          if (c < L) {
+            const stage = c;
+            for (let u = 0; u < 4; u++) {
+              const lo = u * 4;
+              units[u].push({
+                type: `busy-v${u}`,
+                label: `v${u} +p${lo}..${lo + 3} (${stageLabel(stage, L)})`,
+                short: `v${u}:${stageLabel(stage, L)[0]}`,
+                stage, lanes: 4, doneDelta: stage === L - 1 ? 4 : 0
+              });
+            }
+          } else {
+            const rStage = c - L;
+            units[0].push({
+              type: "reduce",
+              label: rStage === L - 1 ? "acc.sum() Ready" : "reduce v0..v3",
+              short: "sum",
+              stage: rStage
+            });
+            for (let u = 1; u < 4; u++) units[u].push({ type: "idle", label: "idle" });
+          }
+        }
+        return { kind, title: "16 Accumulators (v0..v3, your ops::dot, all 4 units filled)", badge: "badge-acc16", badgeText: "16 lanes in flight", units, totalCycles, reduceCycle: L };
+      }
+
+      let state = {
+        mode: "race",
+        cycle: 0,
+        playing: true,
+        speedMs: 400,
+        latency: 3,
+        selectedProduct: 2
+      };
+
+      let timerId = null;
+
+      function activeKinds() {
+        if (state.mode === "race") return ["serial", "acc8", "acc16"];
+        return [state.mode];
+      }
+
+      function maxCyclesForView() {
+        const schedules = activeKinds().map(k => buildSchedule(k, state.latency));
+        return Math.max(...schedules.map(s => s.totalCycles));
+      }
+
+      function renderSimulator() {
+        const container = document.getElementById("tracks-container");
+        const kinds = activeKinds();
+        const schedules = kinds.map(k => buildSchedule(k, state.latency));
+        // Use the longest visible schedule as the shared ruler so time differences stay to scale
+        const rulerCols = Math.min(Math.max(...schedules.map(s => s.totalCycles)), 24);
+        const L = state.latency;
+
+        container.innerHTML = "";
+
+        schedules.forEach(sched => {
+          const track = document.createElement("div");
+          track.className = "track";
+
+          const curC = Math.min(state.cycle, sched.totalCycles - 1);
+          const isFinished = state.cycle >= sched.totalCycles - 1;
+
+          // Compute live counters at cycle state.cycle
+          let added = 0;
+          let waitCycles = 0;
+          let inFlight = 0;
+
+          if (sched.kind === "serial") {
+            const evalC = Math.min(state.cycle, sched.totalCycles - 1);
+            added = Math.min(16, Math.floor((evalC + 1) / L));
+            for (let c = 0; c <= evalC; c++) {
+              if (sched.units[0][c].isStalled) waitCycles++;
+            }
+            inFlight = isFinished && state.cycle >= sched.totalCycles ? 0 : 1;
+          } else if (sched.kind === "acc8") {
+            const evalC = Math.min(state.cycle, sched.totalCycles - 1);
+            for (let c = 0; c <= evalC; c++) {
+              if (sched.units[0][c].doneDelta) added += 8;
+            }
+            if (evalC < 2 * L) inFlight = 8;
+            else inFlight = isFinished ? 0 : 2;
+          } else {
+            const evalC = Math.min(state.cycle, sched.totalCycles - 1);
+            if (evalC >= L - 1) added = 16;
+            inFlight = evalC < L ? 16 : (isFinished ? 0 : 4);
+          }
+
+          // Header + counters
+          const header = document.createElement("div");
+          header.className = "track-header";
+          header.innerHTML = `
+            <div class="track-name">
+              <span>${sched.title}</span>
+              <span class="badge ${sched.badge}">${sched.badgeText}</span>
+            </div>
+            <div class="counters">
+              <div class="counter-pill">Cycle <strong>${Math.min(state.cycle + 1, sched.totalCycles)}/${sched.totalCycles}</strong></div>
+              <div class="counter-pill good">Added <strong>${added}/16</strong></div>
+              <div class="counter-pill">In Flight <strong>${inFlight}</strong></div>
+              <div class="counter-pill ${waitCycles > 0 ? "warn" : ""}">Stalled <strong>${waitCycles} cyc</strong></div>
+            </div>
+          `;
+          track.appendChild(header);
+
+          // Live register strip
+          const regStrip = document.createElement("div");
+          regStrip.className = "reg-strip";
+          if (sched.kind === "serial") {
+            const slot = sched.units[0][curC];
+            const locked = slot.s0Locked && state.cycle < sched.totalCycles - 1;
+            const pCur = slot.p;
+            regStrip.innerHTML = `
+              <div class="reg-box ${locked ? "locked" : "ready"}">
+                <div class="reg-top">
+                  <span>Scalar Register s0</span>
+                  <span class="${locked ? "reg-state-locked" : "reg-state-ready"}">${locked ? "LOCKED (waiting on pipeline)" : "READY (writeback done)"}</span>
+                </div>
+                <div class="reg-expr">s0 = ${added === 0 ? "0.0" : `p0 + ... + p${Math.min(added - 1, 15)}`} &nbsp;&rarr;&nbsp; ${isFinished ? "done" : `next: +p${pCur}`}</div>
+              </div>
+            `;
+          } else if (sched.kind === "acc8") {
+            const chunk = curC < L ? 0 : 1;
+            const inReduce = curC >= 2 * L;
+            regStrip.innerHTML = `
+              <div class="reg-box active-vec">
+                <div class="reg-top"><span>Vector v0 [acc0..3]</span><span class="reg-state-vec">${inReduce ? "FINAL SUM" : `CHUNK ${chunk} ACTIVE`}</span></div>
+                <div class="reg-expr">${inReduce ? "reducing v0 lanes" : `[p${chunk*8}+, p${chunk*8+1}+, p${chunk*8+2}+, p${chunk*8+3}+]`}</div>
+              </div>
+              <div class="reg-box active-vec" style="border-color: rgba(16,185,129,0.6);">
+                <div class="reg-top"><span>Vector v1 [acc4..7]</span><span class="reg-state-ready">${inReduce ? "FINAL SUM" : `CHUNK ${chunk} ACTIVE`}</span></div>
+                <div class="reg-expr">${inReduce ? "reducing v1 lanes" : `[p${chunk*8+4}+, p${chunk*8+5}+, p${chunk*8+6}+, p${chunk*8+7}+]`}</div>
+              </div>
+            `;
+          } else {
+            const inReduce = curC >= L;
+            regStrip.innerHTML = [0, 1, 2, 3].map(u => `
+              <div class="reg-box active-vec" style="min-width:140px;">
+                <div class="reg-top"><span>Vector v${u}</span><span class="reg-state-vec">${inReduce ? "REDUCE" : "4 LANES"}</span></div>
+                <div class="reg-expr">acc[${u*4}..${u*4+3}] &larr; p${u*4}..${u*4+3}</div>
+              </div>
+            `).join("");
+          }
+          track.appendChild(regStrip);
+
+          // Gantt grid: show shared cycle window starting from 0..rulerCols (or sliding if serial > 24)
+          const windowCols = Math.min(24, maxCyclesForView());
+          let startCol = 0;
+          if (state.cycle >= windowCols) {
+            startCol = Math.min(state.cycle - windowCols + 1, Math.max(0, sched.totalCycles - windowCols));
+          }
+          const displayCols = windowCols;
+
+          const wrap = document.createElement("div");
+          wrap.className = "timeline-wrap";
+          const gantt = document.createElement("div");
+          gantt.className = "gantt";
+          gantt.style.gridTemplateColumns = `72px repeat(${displayCols}, minmax(22px, 1fr))`;
+
+          // Cycle ruler row
+          const corner = document.createElement("div");
+          corner.className = "gantt-label";
+          corner.textContent = "Unit \\ Cyc";
+          gantt.appendChild(corner);
+
+          for (let col = 0; col < displayCols; col++) {
+            const c = startCol + col;
+            const head = document.createElement("div");
+            head.className = "gantt-cycle-head" + (c === state.cycle ? " now" : "");
+            head.textContent = `${c + 1}`;
+            gantt.appendChild(head);
+          }
+
+          // 4 Addition Unit rows
+          for (let u = 0; u < 4; u++) {
+            const uLabel = document.createElement("div");
+            uLabel.className = "gantt-label";
+            uLabel.textContent = `Add Unit ${u}`;
+            gantt.appendChild(uLabel);
+
+            for (let col = 0; col < displayCols; col++) {
+              const c = startCol + col;
+              const cell = document.createElement("div");
+              cell.className = "cell";
+              if (c === state.cycle) cell.classList.add("now-col");
+              if (c > state.cycle) cell.classList.add("future");
+
+              if (c < sched.totalCycles) {
+                const slot = sched.units[u][c];
+                if (slot.type === "wait") {
+                  cell.classList.add("wait");
+                  cell.textContent = "WAIT";
+                  cell.title = `Cycle ${c + 1}: ${slot.full}`;
+                } else if (slot.type !== "idle") {
+                  cell.classList.add(slot.type);
+                  cell.textContent = slot.short || slot.label;
+                  cell.title = `Cycle ${c + 1}: ${slot.full || slot.label}`;
+                } else {
+                  cell.textContent = "·";
+                }
+              } else {
+                cell.textContent = "done";
+              }
+              gantt.appendChild(cell);
+            }
+          }
+
+          wrap.appendChild(gantt);
+          track.appendChild(wrap);
+          container.appendChild(track);
+        });
+      }
+
+      // Panel 2: Dependency Graph
+      function renderDependencyGraph() {
+        const chipsEl = document.getElementById("product-chips");
+        chipsEl.innerHTML = "";
+        for (let i = 0; i < 8; i++) {
+          const btn = document.createElement("button");
+          btn.className = "p-chip" + (state.selectedProduct === i ? " selected" : "");
+          btn.textContent = `p${i} = a[${i}]*b[${i}]`;
+          btn.addEventListener("mouseenter", () => selectProduct(i));
+          btn.addEventListener("click", () => selectProduct(i));
+          chipsEl.appendChild(btn);
+        }
+
+        const sel = state.selectedProduct;
+        const serialNodes = [];
+        const widthS = 470;
+        const stepX = 52;
+        for (let i = 0; i < 8; i++) {
+          const x = 34 + i * stepX;
+          const active = i <= sel;
+          const isTarget = i === sel;
+          const fill = isTarget ? "#f97316" : (active ? "rgba(249,115,22,0.28)" : "#131b2b");
+          const stroke = active ? "#fb923c" : "#334155";
+          if (i < 7) {
+            serialNodes.push(`<line x1="${x + 17}" y1="45" x2="${x + stepX - 17}" y2="45" stroke="${i < sel ? "#fb923c" : "#334155"}" stroke-width="${i < sel ? 2.5 : 1.5}" />`);
+          }
+          serialNodes.push(`
+            <circle cx="${x}" cy="45" r="16" fill="${fill}" stroke="${stroke}" stroke-width="2" />
+            <text x="${x}" y="49" text-anchor="middle" font-size="11" font-family="monospace" fill="#f8fafc">+p${i}</text>
+          `);
+        }
+        document.getElementById("serial-svg-box").innerHTML = `
+          <svg viewBox="0 0 ${widthS} 90" width="100%" height="90">
+            ${serialNodes.join("")}
+            <text x="16" y="80" font-size="11" font-family="monospace" fill="#94a3b8">
+              Path to p${sel}: must wait for ${sel} earlier addition${sel === 1 ? "" : "s"} (${sel * state.latency} cycles)
+            </text>
+          </svg>
+        `;
+
+        const lanes = [];
+        const selReg = sel < 4 ? "v0" : "v1";
+        for (let i = 0; i < 8; i++) {
+          const y = 20 + i * 22;
+          const isSel = i === sel;
+          const regColor = i < 4 ? "#22d3ee" : "#10b981";
+          const stroke = isSel ? "#fbbf24" : regColor;
+          const bg = isSel ? "rgba(251,191,36,0.28)" : "rgba(30,41,59,0.7)";
+          lanes.push(`
+            <rect x="14" y="${y - 9}" width="64" height="17" rx="4" fill="${bg}" stroke="${stroke}" stroke-width="${isSel ? 2 : 1.2}" />
+            <text x="46" y="${y + 3}" text-anchor="middle" font-size="10" font-family="monospace" fill="#f8fafc">acc[${i}]</text>
+            <line x1="78" y1="${y}" x2="180" y2="${y}" stroke="${stroke}" stroke-width="${isSel ? 2.2 : 1.2}" />
+            <rect x="180" y="${y - 9}" width="52" height="17" rx="4" fill="${bg}" stroke="${stroke}" stroke-width="${isSel ? 2 : 1.2}" />
+            <text x="206" y="${y + 3}" text-anchor="middle" font-size="10" font-family="monospace" fill="#f8fafc">+p${i}</text>
+            <line x1="232" y1="${y}" x2="325" y2="97" stroke="${isSel ? "#fbbf24" : "#334155"}" stroke-width="${isSel ? 2 : 1}" />
+          `);
+        }
+        document.getElementById("acc8-svg-box").innerHTML = `
+          <svg viewBox="0 0 430 198" width="100%" height="198">
+            <rect x="4" y="8" width="236" height="90" rx="8" fill="rgba(34,211,238,0.05)" stroke="rgba(34,211,238,0.3)" />
+            <text x="246" y="54" font-size="10" font-family="monospace" fill="#67e8f9">v0 (4 lanes)</text>
+            <rect x="4" y="102" width="236" height="90" rx="8" fill="rgba(16,185,129,0.05)" stroke="rgba(16,185,129,0.3)" />
+            <text x="246" y="148" font-size="10" font-family="monospace" fill="#6ee7b7">v1 (4 lanes)</text>
+            ${lanes.join("")}
+            <rect x="325" y="82" width="94" height="30" rx="6" fill="rgba(251,191,36,0.16)" stroke="#fbbf24" />
+            <text x="372" y="101" text-anchor="middle" font-size="10" font-family="monospace" fill="#fef3c7">acc.sum()</text>
+          </svg>
+        `;
+
+        document.getElementById("dep-explain").innerHTML =
+          `<strong>Selected <code>p${sel}</code>:</strong> In <code>.sum()</code>, <code>p${sel}</code> depends on all <code>${sel}</code> preceding terms (` +
+          (sel === 0 ? "starts immediately" : `waits behind <code>p0..p${sel - 1}</code>`) +
+          `). In <code>ops::dot</code>, <code>p${sel}</code> adds straight into <code>acc[${sel}]</code> (lane ${sel % 4} of vector register <code>${selReg}</code>) with zero dependence on the other 7 lanes. ` +
+          `Because 32-bit floating-point addition rounds after each add, summing 8 partial lanes once at the end shifts the final value by ~<code>3.10e-6</code> — which is exactly why Rust won't reorder <code>.sum()</code> on its own.`;
+      }
+
+      function selectProduct(i) {
+        state.selectedProduct = i;
+        renderDependencyGraph();
+      }
+
+      // Panel 3: Measured Bars
+      function renderBenchBars() {
+        const container = document.getElementById("bench-bars");
+        const maxGflops = Math.max(...BENCH_DATA.map(d => d.gflops));
+        container.innerHTML = BENCH_DATA.map(row => {
+          const pct = (row.gflops / maxGflops) * 100;
+          const fillClass = row.kind === "serial" ? "serial" : (row.kind === "best" ? "best" : (row.kind === "fma" ? "fma" : ""));
+          return `
+            <div class="bar-row ${row.highlight ? "highlight" : ""}">
+              <div class="bar-label">${row.name}</div>
+              <div class="bar-track"><div class="bar-fill ${fillClass}" style="width:${pct.toFixed(1)}%"></div></div>
+              <div class="bar-metrics">
+                <strong>${row.gflops.toFixed(2)}</strong> GFLOP/s (${row.speedup.toFixed(2)}&times;)
+                <span class="diff-sub">${row.ns.toFixed(4)} ns/el &middot; |diff| ${row.diff}</span>
+              </div>
+            </div>
+          `;
+        }).join("");
+      }
+
+      // Timer & Event Wiring
+      function restartTimer() {
+        if (timerId) clearInterval(timerId);
+        if (!state.playing) return;
+        timerId = setInterval(() => {
+          const maxC = maxCyclesForView();
+          if (state.cycle + 1 >= maxC) {
+            state.cycle = 0;
+          } else {
+            state.cycle += 1;
+          }
+          renderSimulator();
+        }, state.speedMs);
+      }
+
+      document.querySelectorAll("#mode-tabs button").forEach(btn => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll("#mode-tabs button").forEach(b => b.classList.remove("active"));
+          btn.classList.add("active");
+          state.mode = btn.dataset.mode;
+          state.cycle = 0;
+          renderSimulator();
+        });
+      });
+
+      document.querySelectorAll(".speed-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll(".speed-btn").forEach(b => b.classList.remove("active"));
+          btn.classList.add("active");
+          state.speedMs = Number(btn.dataset.ms);
+          restartTimer();
+        });
+      });
+
+      document.querySelectorAll(".lat-btn").forEach(btn => {
+        btn.addEventListener("click", () => {
+          document.querySelectorAll(".lat-btn").forEach(b => b.classList.remove("active"));
+          btn.classList.add("active");
+          state.latency = Number(btn.dataset.lat);
+          state.cycle = 0;
+          renderSimulator();
+          renderDependencyGraph();
+        });
+      });
+
+      const playBtn = document.getElementById("play-btn");
+      playBtn.addEventListener("click", () => {
+        state.playing = !state.playing;
+        playBtn.textContent = state.playing ? "Pause" : "Play";
+        restartTimer();
+      });
+
+      document.getElementById("prev-btn").addEventListener("click", () => {
+        state.playing = false;
+        playBtn.textContent = "Play";
+        restartTimer();
+        state.cycle = Math.max(0, state.cycle - 1);
+        renderSimulator();
+      });
+
+      document.getElementById("next-btn").addEventListener("click", () => {
+        state.playing = false;
+        playBtn.textContent = "Play";
+        restartTimer();
+        state.cycle = Math.min(maxCyclesForView() - 1, state.cycle + 1);
+        renderSimulator();
+      });
+
+      document.getElementById("reset-btn").addEventListener("click", () => {
+        state.cycle = 0;
+        renderSimulator();
+      });
+
+      renderSimulator();
+      renderDependencyGraph();
+      renderBenchBars();
+      restartTimer();
+    })();
+  </script>
+</body>
+</html>
