@@ -1,3 +1,4 @@
 /target
 *.safetensors
 /crates/inference/data/
+*.agents

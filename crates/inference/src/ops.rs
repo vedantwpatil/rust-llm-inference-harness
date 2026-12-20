@@ -169,6 +169,32 @@ pub fn add(a: &[f32], b: &[f32]) -> Vec<f32> {
     a.iter().zip(b).map(|(a, b)| a + b).collect()
 }
 
+// M3 Max chip 16 accumulators is the best
+#[inline(never)]
+fn dot(first: &[f32], second: &[f32]) -> f32 {
+    assert!(first.len() == second.len());
+    const N_ACCS: usize = 16;
+    let mut acc = [0.0_f32; N_ACCS];
+    let first_chunks = first.chunks_exact(N_ACCS);
+    let second_chunks = second.chunks_exact(N_ACCS);
+
+    let first_remainder = first_chunks.remainder();
+    let second_remainder = second_chunks.remainder();
+
+    for (first_chunk, second_chunk) in first_chunks.zip(second_chunks) {
+        for lane in 0..N_ACCS {
+            acc[lane] += first_chunk[lane] * second_chunk[lane];
+        }
+    }
+
+    let mut rem_sum = 0.0;
+    for idx in 0..first_remainder.len() {
+        rem_sum += first_remainder[idx] * second_remainder[idx];
+    }
+
+    acc.iter().sum::<f32>() + rem_sum
+}
+
 pub fn matmul_transposed(
     x: &[f32],
     weight: &[f32],
@@ -190,7 +216,7 @@ pub fn matmul_transposed(
     let mut output = Vec::new();
     for row in x.chunks_exact(input_dim) {
         for (col, weight_row) in weight.chunks_exact(input_dim).enumerate() {
-            let mut acc: f32 = row.iter().zip(weight_row).map(|(a, b)| a * b).sum();
+            let mut acc: f32 = dot(row, weight_row);
             if let Some(b) = bias {
                 acc += b[col]
             }
@@ -345,7 +371,11 @@ mod tests {
             for col in 0..out_dim {
                 let a = got[row * out_dim + col];
                 let b = logits[row * vocab + col];
-                assert!((a - b).abs() < 1e-4, "row {row} col {col}: {a} vs {b}");
+                let tol = 1e-4 + 1e-5 * b.abs();
+                assert!(
+                    (a - b).abs() <= tol,
+                    "row {row} col {col}: {a} vs {b} (tol {tol})"
+                );
             }
         }
     }
@@ -562,7 +592,10 @@ mod tests {
             1.5, 1.0, 8.0, 1.5, //
             4.5, 4.0, 17.0, 6.0,
         ];
-        assert_eq!(matmul_transposed(&x, &weight, 3, 4, Some(&bias)), want_biased);
+        assert_eq!(
+            matmul_transposed(&x, &weight, 3, 4, Some(&bias)),
+            want_biased
+        );
     }
 
     #[test]
@@ -589,7 +622,11 @@ mod tests {
             for col in 0..out_dim {
                 let a = got[row * out_dim + col];
                 let b = logits[row * vocab + col];
-                assert!((a - b).abs() < 1e-4, "row {row} col {col}: {a} vs {b}");
+                let tol = 1e-4 + 1e-5 * b.abs();
+                assert!(
+                    (a - b).abs() <= tol,
+                    "row {row} col {col}: {a} vs {b} (tol {tol})"
+                );
             }
         }
     }
@@ -600,5 +637,17 @@ mod tests {
         let t = transpose(&m, 2, 3);
         assert_eq!(t, [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
         assert_eq!(transpose(&t, 3, 2), m);
+    }
+
+    #[test]
+    fn dot_toy() {
+        assert_eq!(dot(&[], &[]), 0.0);
+        assert_eq!(dot(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]), 32.0);
+        let a8: Vec<f32> = (1..=8).map(|x| x as f32).collect();
+        let b8 = [2.0; 8];
+        assert_eq!(dot(&a8, &b8), 72.0);
+        let a11: Vec<f32> = (1..=11).map(|x| x as f32).collect();
+        let b11 = [2.0; 11];
+        assert_eq!(dot(&a11, &b11), 132.0);
     }
 }

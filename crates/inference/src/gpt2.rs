@@ -65,8 +65,7 @@ pub fn transformer_block(
 
     let mlp_proj_weight = layer_values(weights, layer, "mlp.c_proj.weight");
     let mlp_proj_bias = layer_values(weights, layer, "mlp.c_proj.bias");
-    let mlp_out =
-        ops::matmul_transposed(&act, mlp_proj_weight, hidden, width, Some(mlp_proj_bias));
+    let mlp_out = ops::matmul_transposed(&act, mlp_proj_weight, hidden, width, Some(mlp_proj_bias));
 
     ops::add(&after_attn, &mlp_out)
 }
