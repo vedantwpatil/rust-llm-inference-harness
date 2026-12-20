@@ -50,7 +50,7 @@ fn main() {
     });
 
     let tok = Tokenizer::from_gpt2_merges(&merges_txt);
-    let weights = safetensors::load(model_path);
+    let weights = gpt2::prepare_weights(safetensors::load(model_path));
 
     let prompt_ids = tok.encode(&prompt);
     if prompt_ids.is_empty() {
@@ -87,7 +87,7 @@ fn main() {
         };
         let hidden = gpt2::forward_hidden(&weights, input, &mut cache);
         let last = &hidden[hidden.len() - width..];
-        let scores = ops::matmul_transposed(last, wte, width, vocab);
+        let scores = ops::matmul_transposed(last, wte, width, vocab, None);
         let next_id = argmax(&scores) as u32;
         if next_id == eos {
             break;

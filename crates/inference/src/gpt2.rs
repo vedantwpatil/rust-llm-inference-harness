@@ -43,13 +43,14 @@ pub fn transformer_block(
 
     let attn_weight = layer_values(weights, layer, "attn.c_attn.weight");
     let attn_bias = layer_values(weights, layer, "attn.c_attn.bias");
-    let qkv = ops::matmul(&ln_1, attn_weight, attn_bias, width, 3 * width);
+    let qkv = ops::matmul_transposed(&ln_1, attn_weight, width, 3 * width, Some(attn_bias));
     let attn =
         ops::causal_attention_cached(&qkv, &mut cache.keys, &mut cache.values, width, n_heads);
 
     let attn_proj_weight = layer_values(weights, layer, "attn.c_proj.weight");
     let attn_proj_bias = layer_values(weights, layer, "attn.c_proj.bias");
-    let attn_out = ops::matmul(&attn, attn_proj_weight, attn_proj_bias, width, width);
+    let attn_out =
+        ops::matmul_transposed(&attn, attn_proj_weight, width, width, Some(attn_proj_bias));
     let after_attn = ops::add(input, &attn_out);
 
     let ln_2_weight = layer_values(weights, layer, "ln_2.weight");
@@ -58,13 +59,14 @@ pub fn transformer_block(
 
     let (mlp_fc_shape, mlp_fc_weight) = &weights[&format!("h.{layer}.mlp.c_fc.weight")];
     let mlp_fc_bias = layer_values(weights, layer, "mlp.c_fc.bias");
-    let hidden = mlp_fc_shape[1];
-    let up = ops::matmul(&ln_2, mlp_fc_weight, mlp_fc_bias, width, hidden);
+    let hidden = mlp_fc_shape[0];
+    let up = ops::matmul_transposed(&ln_2, mlp_fc_weight, width, hidden, Some(mlp_fc_bias));
     let act = ops::gelu(&up);
 
     let mlp_proj_weight = layer_values(weights, layer, "mlp.c_proj.weight");
     let mlp_proj_bias = layer_values(weights, layer, "mlp.c_proj.bias");
-    let mlp_out = ops::matmul(&act, mlp_proj_weight, mlp_proj_bias, hidden, width);
+    let mlp_out =
+        ops::matmul_transposed(&act, mlp_proj_weight, hidden, width, Some(mlp_proj_bias));
 
     ops::add(&after_attn, &mlp_out)
 }
@@ -95,7 +97,7 @@ pub fn forward(weights: &Tensors, ids: &[u32]) -> Vec<f32> {
     let vocab = wte_shape[0];
     let width = wte_shape[1];
 
-    ops::matmul_transposed(&hidden, wte, width, vocab)
+    ops::matmul_transposed(&hidden, wte, width, vocab, None)
 }
 
 pub fn generate_greedy(weights: &Tensors, prompt: &[u32], max_new_tokens: usize) -> Vec<u32> {
@@ -115,7 +117,7 @@ pub fn generate_greedy(weights: &Tensors, prompt: &[u32], max_new_tokens: usize)
         };
         let hidden = forward_hidden(weights, input, &mut cache);
         let last = &hidden[hidden.len() - width..];
-        let score = ops::matmul_transposed(last, wte, width, vocab);
+        let score = ops::matmul_transposed(last, wte, width, vocab, None);
         let mut best_idx = 0;
         for (i, &val) in score.iter().enumerate() {
             if val > score[best_idx] {
@@ -128,10 +130,40 @@ pub fn generate_greedy(weights: &Tensors, prompt: &[u32], max_new_tokens: usize)
     tokens
 }
 
+pub fn prepare_weights(mut weights: Tensors) -> Tensors {
+    let names = [
+        "attn.c_attn.weight",
+        "attn.c_proj.weight",
+        "mlp.c_fc.weight",
+        "mlp.c_proj.weight",
+    ];
+    for layer in 0..12 {
+        for name in names {
+            let (shape, values) = weights.get_mut(&format!("h.{layer}.{name}")).unwrap();
+            let rows = shape[0];
+            let cols = shape[1];
+            *values = ops::transpose(values, rows, cols);
+            *shape = vec![cols, rows];
+        }
+    }
+    weights
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::safetensors::gpt2_fixtures;
+
+    fn prepared_fixtures() -> Option<(&'static Tensors, &'static Tensors)> {
+        static PREPARED: std::sync::OnceLock<Option<(Tensors, &'static Tensors)>> =
+            std::sync::OnceLock::new();
+        PREPARED
+            .get_or_init(|| {
+                gpt2_fixtures().map(|(raw, reference)| (prepare_weights(raw.clone()), reference))
+            })
+            .as_ref()
+            .map(|(model, reference)| (model, *reference))
+    }
 
     fn assert_close(got: &[f32], want: &[f32], atol: f32, rtol: f32) {
         assert_eq!(got.len(), want.len());
@@ -151,7 +183,7 @@ mod tests {
 
     #[test]
     fn block0_matches_reference() {
-        let Some((model, reference)) = gpt2_fixtures() else {
+        let Some((model, reference)) = prepared_fixtures() else {
             return;
         };
 
@@ -161,7 +193,7 @@ mod tests {
 
     #[test]
     fn all_blocks_match_reference() {
-        let Some((model, reference)) = gpt2_fixtures() else {
+        let Some((model, reference)) = prepared_fixtures() else {
             return;
         };
 
@@ -175,7 +207,7 @@ mod tests {
 
     #[test]
     fn forward_hidden_matches_reference() {
-        let Some((model, reference)) = gpt2_fixtures() else {
+        let Some((model, reference)) = prepared_fixtures() else {
             return;
         };
 
@@ -186,7 +218,7 @@ mod tests {
 
     #[test]
     fn forward_hidden_cached_matches_full() {
-        let Some((model, reference)) = gpt2_fixtures() else {
+        let Some((model, reference)) = prepared_fixtures() else {
             return;
         };
 
@@ -210,7 +242,7 @@ mod tests {
 
     #[test]
     fn forward_matches_reference() {
-        let Some((model, reference)) = gpt2_fixtures() else {
+        let Some((model, reference)) = prepared_fixtures() else {
             return;
         };
 
@@ -241,7 +273,7 @@ mod tests {
 
     #[test]
     fn generate_greedy_two_tokens_matches_reference() {
-        let Some((model, reference)) = gpt2_fixtures() else {
+        let Some((model, reference)) = prepared_fixtures() else {
             return;
         };
 
@@ -255,7 +287,7 @@ mod tests {
     #[test]
     #[ignore = "slow in debug mode; run with: cargo test --release -p inference -- --ignored"]
     fn generate_greedy_full_matches_reference() {
-        let Some((model, reference)) = gpt2_fixtures() else {
+        let Some((model, reference)) = prepared_fixtures() else {
             return;
         };
 

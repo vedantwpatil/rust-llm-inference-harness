@@ -48,7 +48,7 @@ fn main() {
     });
 
     let tok = Tokenizer::from_gpt2_merges(&merges_txt);
-    let weights = safetensors::load(model_path);
+    let weights = gpt2::prepare_weights(safetensors::load(model_path));
     let prompt_ids = tok.encode(BENCH_PROMPT);
     let max_ctx = weights["wpe.weight"].0[0];
     assert!(prompt_ids.len() + decode_tokens <= max_ctx);
@@ -69,14 +69,14 @@ fn main() {
     let prefill_start = Instant::now();
     let hidden = gpt2::forward_hidden(&weights, &prompt_ids, &mut cache);
     let last = &hidden[hidden.len() - width..];
-    let scores = ops::matmul_transposed(last, wte, width, vocab);
+    let scores = ops::matmul_transposed(last, wte, width, vocab, None);
     let mut next_id = argmax(&scores) as u32;
     let prefill_time = prefill_start.elapsed();
 
     let decode_start = Instant::now();
     for _ in 0..decode_tokens {
         let hidden = gpt2::forward_hidden(&weights, std::slice::from_ref(&next_id), &mut cache);
-        let scores = ops::matmul_transposed(&hidden, wte, width, vocab);
+        let scores = ops::matmul_transposed(&hidden, wte, width, vocab, None);
         next_id = argmax(&scores) as u32;
     }
     let decode_time = decode_start.elapsed();

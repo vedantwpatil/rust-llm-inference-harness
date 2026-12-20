@@ -174,6 +174,7 @@ pub fn matmul_transposed(
     weight: &[f32],
     input_dim: usize,
     output_dim: usize,
+    bias: Option<&[f32]>,
 ) -> Vec<f32> {
     assert!(
         input_dim > 0
@@ -182,11 +183,29 @@ pub fn matmul_transposed(
             && weight.len() == output_dim * input_dim
     );
 
+    if let Some(b) = bias {
+        assert_eq!(b.len(), output_dim)
+    }
+
     let mut output = Vec::new();
     for row in x.chunks_exact(input_dim) {
-        for weight_row in weight.chunks_exact(input_dim) {
-            let acc: f32 = row.iter().zip(weight_row).map(|(a, b)| a * b).sum();
+        for (col, weight_row) in weight.chunks_exact(input_dim).enumerate() {
+            let mut acc: f32 = row.iter().zip(weight_row).map(|(a, b)| a * b).sum();
+            if let Some(b) = bias {
+                acc += b[col]
+            }
             output.push(acc);
+        }
+    }
+    output
+}
+
+pub fn transpose(matrix: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    assert_eq!(matrix.len(), rows * cols);
+    let mut output = vec![0.0; rows * cols];
+    for row in 0..rows {
+        for col in 0..cols {
+            output[col * rows + row] = matrix[row * cols + col];
         }
     }
     output
@@ -447,8 +466,13 @@ mod tests {
         let mut values = Vec::new();
 
         let split = token_count - 2;
-        let mut attn =
-            causal_attention_cached(&qkv[..split * row_stride], &mut keys, &mut values, width, 12);
+        let mut attn = causal_attention_cached(
+            &qkv[..split * row_stride],
+            &mut keys,
+            &mut values,
+            width,
+            12,
+        );
         for pos in split..token_count {
             attn.extend(causal_attention_cached(
                 &qkv[pos * row_stride..(pos + 1) * row_stride],
@@ -532,7 +556,13 @@ mod tests {
             4.0, 5.0, 15.0, 6.0,
         ];
 
-        assert_eq!(matmul_transposed(&x, &weight, 3, 4), want);
+        assert_eq!(matmul_transposed(&x, &weight, 3, 4, None), want);
+        let bias = [0.5, -1.0, 2.0, 0.0];
+        let want_biased = [
+            1.5, 1.0, 8.0, 1.5, //
+            4.5, 4.0, 17.0, 6.0,
+        ];
+        assert_eq!(matmul_transposed(&x, &weight, 3, 4, Some(&bias)), want_biased);
     }
 
     #[test]
@@ -553,7 +583,7 @@ mod tests {
 
         // Check a 64-row slice of wte directly without transposing.
         let out_dim = 64;
-        let got = matmul_transposed(ln_f, &wte[..out_dim * in_dim], in_dim, out_dim);
+        let got = matmul_transposed(ln_f, &wte[..out_dim * in_dim], in_dim, out_dim, None);
         assert_eq!(got.len(), t * out_dim);
         for row in 0..t {
             for col in 0..out_dim {
@@ -562,5 +592,13 @@ mod tests {
                 assert!((a - b).abs() < 1e-4, "row {row} col {col}: {a} vs {b}");
             }
         }
+    }
+
+    #[test]
+    fn transpose_toy() {
+        let m = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        let t = transpose(&m, 2, 3);
+        assert_eq!(t, [1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+        assert_eq!(transpose(&t, 3, 2), m);
     }
 }

@@ -124,6 +124,7 @@ On one core with data in cache `4,4,1` reaches about 113 GFLOP/s (the core's cei
 | Stage                                               | Prefill (tokens/s) | Decode (tokens/s) | Effective decode bandwidth |
 | --------------------------------------------------- | ------------------ | ----------------- | -------------------------- |
 | Naive scalar `[in, out]` matmul + KV cache (1 core) | 15.70              | 10.86             | 5.37 GB/s                  |
+| Transposed `[out, in]` matmul + KV cache (1 core)   | 17.54              | 12.56             | 6.21 GB/s                  |
 
 Prefill is about 440 GFLOP/s (17.5 GFLOP for the prompt in about 40 ms). Decode matmul runs at about 107 GB/s of the roughly 120 GB/s probe, so what is left of the gap to the roofline is spread thin: `gelu` and attention take about 0.3 ms each of 5.3 ms, and each parallel region still pays a small wake-up and join cost.
 
