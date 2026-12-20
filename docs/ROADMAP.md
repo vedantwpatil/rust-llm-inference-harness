@@ -101,7 +101,7 @@ Diagram legend, used in every stage below:
 - **Logits:** one raw score per vocabulary entry for what next token should be. Picking from them (argmax, sampling) yields next id.
 - **Prefill / decode:** prefill runs whole prompt through model in one pass. Decode then produces one token at a time. Prefill compute-bound (matrix times matrix), decode memory-bound (matrix times vector).
 - **KV cache:** attention keys and values of every past token, kept per layer so decode does not recompute.
-- **Roofline:** speed ceiling set by memory bandwidth. Decode reads every weight once per token, so tokens/sec at most memory bandwidth divided by bytes read per token. Measured baselines on Apple M3 Max live in [DEVELOPMENT_NOTES.md](DEVELOPMENT_NOTES.md#speed).
+- **Roofline:** speed ceiling set by memory bandwidth. Decode reads every weight once per token, so tokens/sec at most memory bandwidth divided by bytes read per token. Measured baselines on Apple M3 Max live in [BENCH.md](BENCH.md#stage-2-gpt-2-on-the-cpu).
 
 ## Principles for every stage
 
@@ -149,7 +149,7 @@ Complete and checked against tiktoken's `gpt2` encoding, apart from the decision
 
 **Open decisions in stage 1**
 
-- **Encoder speed (deferred).** Current speed (~5.75 MB/s, [baseline](DEVELOPMENT_NOTES.md#benchmarks)) tokenizes a 4,000-token coding prompt in a few milliseconds, so beating tiktoken is not a goal. Revisit only if tokenization shows up in stage 6 profiling (path: integer id tables instead of `String`s, incremental adjacent-pair ranks, heap plus linked list for O(n log n)).
+- **Encoder speed (deferred).** Current speed (~5.75 MB/s, [baseline](BENCH.md#stage-1-tokenizer-benchmarks)) tokenizes a 4,000-token coding prompt in a few milliseconds, so beating tiktoken is not a goal. Revisit only if tokenization shows up in stage 6 profiling (path: integer id tables instead of `String`s, incremental adjacent-pair ranks, heap plus linked list for O(n log n)).
 - **Special tokens in input.** Specials in text always become their id. tiktoken refuses them unless `allowed_special` allows them, which matters once untrusted text (file contents, command output) reaches the tokenizer in stage 6. Decide before stage 6 whether `encode` takes an allow-list.
 - **Count type.** Pair counts are `u32` and overflow past about 4.29e9 occurrences of one pair. Irrelevant at toy scale, revisit before training on a real corpus. See [I32_VS_U32.md](I32_VS_U32.md).
 - **Id-to-bytes table.** Needed by stage 4. `Tokenizer.vocab` holds GPT-2 symbol chars, and converting them needs `char_to_byte` (`pub(crate)`). Needs a public way to get each id's raw bytes. `inference` takes the table as data for grammar masks and stop strings ([Crate map](#crate-map)).
@@ -538,7 +538,7 @@ Cheaper first variant: prompt lookup decoding. No draft model: match the last fe
 └────────────┘    ╚══════════╝    ╚═════════════╝    └──────────────┘
 ```
 
-**Check before starting.** Profile GPU (CUDA / Metal) prefill and decode per op. Build only if non-matmul ops plus dispatch overhead take meaningful share of time. On CPU decode share is small ([Performance ceiling](DEVELOPMENT_NOTES.md#performance-ceiling)).
+**Check before starting.** Profile GPU (CUDA / Metal) prefill and decode per op. Build only if non-matmul ops plus dispatch overhead take meaningful share of time. On CPU decode share is small ([Performance ceiling](BENCH.md#performance-ceiling)).
 
 **Scope**
 
